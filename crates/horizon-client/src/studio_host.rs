@@ -178,6 +178,22 @@ pub struct StudioEntityInfo {
     pub is_mob: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StudioMobPose {
+    pub body_yaw: f32,
+    pub head_yaw: f32,
+    pub head_pitch: f32,
+    /// Walk cycle phase in radians (drives leg/arm swing in Horizon's mob models).
+    pub limb_position: f32,
+    /// Walk cycle amplitude `0.0..=1.0`.
+    pub limb_speed: f32,
+    /// Melee attack swing progress `0.0..=1.0`.
+    pub attack_progress: f32,
+    /// Elapsed animation age in ticks (drives idle breathing, wings, Warden tendrils, Blaze rods, etc.).
+    pub age_ticks: f32,
+    pub crouching: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StudioEquipmentSlot {
     MainHand,
@@ -418,6 +434,17 @@ impl<'g, 'a> StudioGameBridge<'g, 'a> {
         self.game.studio_entity_preview_mesh(kind)
     }
 
+    /// Builds the real Minecraft 26.3 entity mesh vertices and tight `[min, max]` AABB for `kind`
+    /// evaluated at `pose` (body/head orientation, walk cycle, melee swing, age ticks, crouching)
+    /// without spawning anything into the live world.
+    pub fn entity_posed_mesh(
+        &self,
+        kind: &str,
+        pose: StudioMobPose,
+    ) -> Option<(Vec<horizon_client::mesher::Vertex>, [f32; 3], [f32; 3])> {
+        self.game.studio_entity_posed_mesh(kind, pose)
+    }
+
     /// Enumerates all registered Minecraft 26.3 items from Horizon's live registry and active
     /// item models, sorted alphabetically by namespaced item ID.
     pub fn list_items(&self) -> Vec<StudioItemInfo> {
@@ -608,6 +635,23 @@ impl<'g, 'a> StudioGameBridge<'g, 'a> {
     /// so Studio can steer summoned mobs (e.g. `minecraft:warden`) cleanly with `move_entity`.
     pub fn set_entity_no_ai(&mut self, id: u32, no_ai: bool) -> Result<(), String> {
         self.game.studio_set_entity_no_ai(id, no_ai)
+    }
+
+    /// Applies an authoritative combat hit (damage, 3D knockback impulse in blocks/tick, and
+    /// hurt-flash/hitstun ticks) to live mob `entity_id` on both the integrated server and
+    /// local client immediately.
+    ///
+    /// Returns `Ok(true)` if `entity_id` matched a live mob, or `Ok(false)` if no matching
+    /// live mob exists.
+    pub fn apply_combat_hit(
+        &mut self,
+        entity_id: u32,
+        damage: f32,
+        knockback: glam::Vec3,
+        hurt_ticks: u8,
+    ) -> Result<bool, String> {
+        self.game
+            .studio_apply_combat_hit(entity_id, damage, knockback, hurt_ticks)
     }
 
     pub fn run_command(&mut self, cmd: &str) -> Result<String, String> {

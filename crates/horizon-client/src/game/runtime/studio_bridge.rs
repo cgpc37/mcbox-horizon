@@ -4,8 +4,9 @@
 use super::*;
 use crate::studio_host::{
     StudioEntityInfo, StudioEntityPose, StudioEquipmentSlot, StudioFrameInject, StudioGameBridge,
-    StudioHost, StudioItemInfo, StudioPaintingVariant, StudioPoseState, StudioRaycastHit,
-    StudioSoundEventInfo, StudioWorldProjectInfo, StudioWorldProjectRequest, StudioWorldTemplate,
+    StudioHost, StudioItemInfo, StudioMobPose, StudioPaintingVariant, StudioPoseState,
+    StudioRaycastHit, StudioSoundEventInfo, StudioWorldProjectInfo, StudioWorldProjectRequest,
+    StudioWorldTemplate,
 };
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -32,6 +33,71 @@ pub(super) struct PendingPostOpen {
     pub stamp: Option<PostOpenStamp>,
     pub freeze_time_and_weather: bool,
     pub ticks_waited: u32,
+}
+
+const MAX_STUDIO_KNOCKBACK: f64 = 3.9;
+
+fn sanitize_mob_pose(pose: StudioMobPose) -> (StudioMobPose, u32, f32) {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let age_ticks = finite(pose.age_ticks).clamp(0.0, 1.0e9);
+    let whole_ticks = age_ticks.floor();
+    let partial = (age_ticks - whole_ticks).clamp(0.0, 1.0);
+    let clean = StudioMobPose {
+        body_yaw: finite(pose.body_yaw),
+        head_yaw: finite(pose.head_yaw),
+        head_pitch: finite(pose.head_pitch).clamp(-90.0, 90.0),
+        limb_position: finite(pose.limb_position),
+        limb_speed: finite(pose.limb_speed).clamp(0.0, 1.0),
+        attack_progress: finite(pose.attack_progress).clamp(0.0, 1.0),
+        age_ticks,
+        crouching: pose.crouching,
+    };
+    (clean, whole_ticks as u32, partial)
+}
+
+fn sanitize_combat_hit(
+    damage: f32,
+    knockback: glam::Vec3,
+    hurt_ticks: u8,
+) -> (f32, [f64; 3], i32) {
+    let dmg = if damage.is_finite() && damage > 0.0 {
+        damage
+    } else {
+        0.0
+    };
+    let clamp_kb = |v: f32| {
+        if v.is_finite() {
+            f64::from(v).clamp(-MAX_STUDIO_KNOCKBACK, MAX_STUDIO_KNOCKBACK)
+        } else {
+            0.0
+        }
+    };
+    let kb = [
+        clamp_kb(knockback.x),
+        clamp_kb(knockback.y),
+        clamp_kb(knockback.z),
+    ];
+    let ticks = i32::from(hurt_ticks.max(1));
+    (dmg, kb, ticks)
+}
+
+fn apply_combat_knockback(current: Vec3, impulse: [f64; 3]) -> Vec3 {
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let cx = finite(current.x);
+    let cy = finite(current.y);
+    let cz = finite(current.z);
+    let vx = (cx + impulse[0]).clamp(-MAX_STUDIO_KNOCKBACK, MAX_STUDIO_KNOCKBACK);
+    let vy = if impulse[1] > 0.0 {
+        // Cancel downward fall momentum so aerial launcher/juggle combos pop upward reliably.
+        (cy.max(0.0) + impulse[1]).clamp(-MAX_STUDIO_KNOCKBACK, MAX_STUDIO_KNOCKBACK)
+    } else if impulse[1] < 0.0 {
+        // Cancel upward rise so downward slam/spike hits drive downward reliably.
+        (cy.min(0.0) + impulse[1]).clamp(-MAX_STUDIO_KNOCKBACK, MAX_STUDIO_KNOCKBACK)
+    } else {
+        cy
+    };
+    let vz = (cz + impulse[2]).clamp(-MAX_STUDIO_KNOCKBACK, MAX_STUDIO_KNOCKBACK);
+    Vec3::new(vx, vy, vz)
 }
 
 fn validate_folder_name(folder: &str) -> std::result::Result<(), String> {
@@ -874,31 +940,54 @@ impl Game<'_> {
         &self,
         kind: &str,
     ) -> Option<(Vec<horizon_client::mesher::Vertex>, [f32; 3], [f32; 3])> {
-        let trimmed = kind.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let normalized = if trimmed.contains(':') {
-            trimmed.to_owned()
-        } else {
-            format!("minecraft:{trimmed}")
-        };
+        self.studio_entity_posed_mesh(kind, StudioMobPose::default())
+    }
+
+    pub(crate) fn studio_entity_posed_mesh(
+        &self,
+        kind: &str,
+        pose: StudioMobPose,
+    ) -> Option<(Vec<horizon_client::mesher::Vertex>, [f32; 3], [f32; 3])> {
+        let normalized = normalize_namespaced_id(kind)?;
         let mut mob = self
             .prepare_gui_entity(&mod_api::GuiEntity::Kind {
                 kind: normalized,
                 data: Compound::new(),
             })
             .ok()?;
+        let (pose, whole_ticks, partial) = sanitize_mob_pose(pose);
         mob.previous = mob.position;
-        mob.body_yaw = 0.0;
-        mob.previous_body_yaw = 0.0;
-        mob.head_yaw = 0.0;
-        mob.previous_head_yaw = 0.0;
-        mob.head_pitch = 0.0;
-        mob.previous_head_pitch = 0.0;
+        mob.yaw = pose.body_yaw;
+        mob.previous_yaw = pose.body_yaw;
+        mob.body_yaw = pose.body_yaw;
+        mob.previous_body_yaw = pose.body_yaw;
+        mob.head_yaw = pose.head_yaw;
+        mob.previous_head_yaw = pose.head_yaw;
+        mob.head_pitch = pose.head_pitch;
+        mob.previous_head_pitch = pose.head_pitch;
+        mob.limb_speed = pose.limb_speed;
+        mob.previous_limb_speed = pose.limb_speed;
+        // Compensate for `anim::walk_position`'s `limb_position - limb_speed * (1.0 - partial)`
+        // so `pose.limb_position` is preserved verbatim at any fractional `age_ticks`.
+        mob.limb_position = pose.limb_position + pose.limb_speed * (1.0 - partial);
+        mob.anim.attack_anim = pose.attack_progress;
+        mob.anim.attack_anim_o = pose.attack_progress;
+        if mob.species() == horizon_client::mobs::Species::IronGolem
+            && pose.attack_progress > 0.0
+            && pose.attack_progress < 1.0
+        {
+            mob.extra.anim_ticks =
+                ((1.0 - pose.attack_progress) * 10.0).ceil().clamp(1.0, 10.0) as i32;
+        }
+        mob.age = whole_ticks;
+        mob.extra.crouching = pose.crouching;
+        if pose.crouching {
+            mob.extra.avatar_pose = horizon_client::pose::Pose::Crouching;
+        }
         mob.extra.model_scale = 0.0;
         let mut verts = Vec::new();
-        self.gui_entity_geometry(&mob, &mut verts);
+        let p = mob.position;
+        self.gui_entity_geometry_at(&mob, partial, glam::DVec3::new(p.x, p.y, p.z), &mut verts);
         if verts.is_empty() {
             return None;
         }
@@ -2406,6 +2495,91 @@ impl Game<'_> {
         Ok(())
     }
 
+    pub(crate) fn studio_apply_combat_hit(
+        &mut self,
+        entity_id: u32,
+        damage: f32,
+        knockback: glam::Vec3,
+        hurt_ticks: u8,
+    ) -> std::result::Result<bool, String> {
+        let server = self
+            .integrated
+            .as_ref()
+            .ok_or_else(|| "no active integrated server for apply_combat_hit".to_owned())?;
+        let (damage, kb, hurt_time) = sanitize_combat_hit(damage, knockback, hurt_ticks);
+        let hit = server
+            .call(move |g| {
+                g.in_owner_level(|g| {
+                    let (at, new_health, new_vel) = {
+                        let Some(m) = g
+                            .mobs
+                            .iter_mut()
+                            .find(|m| m.id == entity_id && !m.removed && m.alive())
+                        else {
+                            return None;
+                        };
+                        let base_hp = if m.health.is_finite() { m.health } else { 0.0 };
+                        let new_health = (base_hp - damage).max(0.0);
+                        m.health = new_health;
+                        m.hurt_time = hurt_time;
+                        m.last_hurt = damage;
+                        m.last_damage = Some((
+                            horizon_client::mobs::Damage::of(
+                                horizon_client::mobs::DamageKind::Generic,
+                            ),
+                            i64::from(m.age),
+                        ));
+                        let new_vel = apply_combat_knockback(m.velocity, kb);
+                        m.velocity = new_vel;
+                        if kb[1] > 0.0 {
+                            m.on_ground = false;
+                            m.fall_distance = 0.0;
+                        }
+                        m.needs_sync = true;
+                        let voice_idx = if new_health <= 0.0 { 2 } else { 1 };
+                        let sound = horizon_client::mobs::entity_sounds::voices(m)[voice_idx];
+                        if !sound.is_empty() && !m.silent {
+                            let pitch = m.voice_pitch();
+                            let played = m.played_sound(
+                                sound,
+                                horizon_client::mobs::ai::sound_volume(m),
+                                pitch,
+                            );
+                            m.outbox.push(played);
+                        }
+                        (
+                            [m.position.x, m.position.y, m.position.z],
+                            new_health,
+                            [new_vel.x, new_vel.y, new_vel.z],
+                        )
+                    };
+                    if damage > 0.0 {
+                        g.mob_damage_event(entity_id);
+                    }
+                    let cx = (at[0].floor() as i32) >> 4;
+                    let cz = (at[2].floor() as i32) >> 4;
+                    g.world.mark_dirty((cx, cz));
+                    Some((new_health, new_vel))
+                })
+            })
+            .ok_or_else(|| "integrated server did not respond to apply_combat_hit".to_owned())?;
+        let Some((new_health, new_vel)) = hit else {
+            return Ok(false);
+        };
+        // Mirror immediately on the local client so the red hurt flash and knockback velocity
+        // appear on the very next frame at 120 FPS without waiting for the 20 Hz server packet.
+        if let Some(m) = self.mobs.iter_mut().find(|m| m.id == entity_id) {
+            m.health = new_health;
+            m.hurt_time = hurt_time;
+            m.limb_speed = 1.5;
+            m.velocity = Vec3::new(new_vel[0], new_vel[1], new_vel[2]);
+            if kb[1] > 0.0 {
+                m.on_ground = false;
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn studio_run_command(&mut self, cmd: &str) -> std::result::Result<String, String> {
         let trimmed = cmd.trim();
         let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
@@ -3115,5 +3289,78 @@ mod studio_phase2_tests {
         assert_eq!(verts[0].color, 0xFF33_2211);
         assert_eq!(verts[0].light, 240 | (240 << 8));
         assert_eq!(verts[0].layer, 0);
+    }
+
+    #[test]
+    fn mob_pose_default_and_sanitization() {
+        let def = StudioMobPose::default();
+        assert_eq!(def.body_yaw, 0.0);
+        assert_eq!(def.head_yaw, 0.0);
+        assert_eq!(def.head_pitch, 0.0);
+        assert_eq!(def.limb_position, 0.0);
+        assert_eq!(def.limb_speed, 0.0);
+        assert_eq!(def.attack_progress, 0.0);
+        assert_eq!(def.age_ticks, 0.0);
+        assert!(!def.crouching);
+
+        let (clean, whole, partial) = sanitize_mob_pose(StudioMobPose {
+            body_yaw: f32::NAN,
+            head_yaw: 45.0,
+            head_pitch: 140.0,
+            limb_position: 3.25,
+            limb_speed: 2.5,
+            attack_progress: -0.4,
+            age_ticks: 12.75,
+            crouching: true,
+        });
+        assert_eq!(clean.body_yaw, 0.0);
+        assert_eq!(clean.head_yaw, 45.0);
+        assert_eq!(clean.head_pitch, 90.0);
+        assert_eq!(clean.limb_position, 3.25);
+        assert_eq!(clean.limb_speed, 1.0);
+        assert_eq!(clean.attack_progress, 0.0);
+        assert_eq!(whole, 12);
+        assert!((partial - 0.75).abs() < 1e-6);
+        assert!(clean.crouching);
+
+        let (neg_age, neg_whole, neg_partial) = sanitize_mob_pose(StudioMobPose {
+            age_ticks: -10.0,
+            ..StudioMobPose::default()
+        });
+        assert_eq!(neg_age.age_ticks, 0.0);
+        assert_eq!((neg_whole, neg_partial), (0, 0.0));
+    }
+
+    #[test]
+    fn combat_hit_sanitization_and_knockback_juggle() {
+        let (dmg, kb, ticks) =
+            sanitize_combat_hit(-5.0, glam::Vec3::new(f32::NAN, 12.0, -9.0), 0);
+        assert_eq!(dmg, 0.0);
+        assert_eq!(kb, [0.0, MAX_STUDIO_KNOCKBACK, -MAX_STUDIO_KNOCKBACK]);
+        assert_eq!(ticks, 1);
+
+        let (dmg2, kb2, ticks2) =
+            sanitize_combat_hit(6.5, glam::Vec3::new(0.25, 0.75, -0.5), 10);
+        assert_eq!(dmg2, 6.5);
+        assert!((kb2[0] - 0.25).abs() < 1e-6);
+        assert!((kb2[1] - 0.75).abs() < 1e-6);
+        assert!((kb2[2] + 0.5).abs() < 1e-6);
+        assert_eq!(ticks2, 10);
+
+        // Launcher from ground allows vertical impulses above vanilla's 0.4 cap.
+        let launched = apply_combat_knockback(Vec3::ZERO, [0.2, 0.75, -0.1]);
+        assert!((launched.x - 0.2).abs() < 1e-9);
+        assert!((launched.y - 0.75).abs() < 1e-9);
+        assert!((launched.z + 0.1).abs() < 1e-9);
+
+        // Aerial juggle cancels downward fall velocity so upward pop stays responsive.
+        let juggled = apply_combat_knockback(Vec3::new(0.1, -0.4, 0.0), [0.15, 0.5, 0.0]);
+        assert!((juggled.x - 0.25).abs() < 1e-9);
+        assert!((juggled.y - 0.5).abs() < 1e-9);
+
+        // Zero vertical impulse preserves current vertical velocity.
+        let preserved = apply_combat_knockback(Vec3::new(0.0, -0.25, 0.0), [0.3, 0.0, 0.0]);
+        assert!((preserved.x - 0.3).abs() < 1e-9);
+        assert!((preserved.y + 0.25).abs() < 1e-9);
     }
 }
