@@ -1,0 +1,258 @@
+# Game internals a native mod could declare (internals.json) that a pull request removed on purpose, checked by
+# tools/check_mod_api_unchanged.py. A removal passes only when its path is listed here; a listed path the game still
+# has fails, so a line goes when its internal comes back.
+#
+# One line per path: the path as internals.json writes it, then the issue, as `path  #issue`. A line for some of a
+# path's entries names their kind, their cfg or both: `path  kind=field  #issue`, `path  kind=fn  cfg=unix  #issue`
+# (`cfg=` alone: the unconditional ones). Lines starting with # are comments.
+horizon_client::game::permission_service::PermissionService::query  #17822
+horizon_client::game::dispenser::section_order  #19368
+horizon_client::game::native_replay::DEVICE_NAMES  #19310
+horizon_client::game::native_replay::MAX_RECORDING_ID  #19310
+horizon_client::game::native_replay::reparse_point  #19310
+horizon_client::game::native_replay::valid_id  #19310
+# The old per-player square cache of the spawning pass: the counter it fed is gone (#16223).
+horizon_client::game::natural_spawning::SpawnScratch::holds  #16223
+horizon_client::game::natural_spawning::SpawnScratch::neighbours  #16223
+horizon_client::game::natural_spawning::SpawnScratch::overlap  #16223
+horizon_client::game::natural_spawning::SpawnScratch::segments  #16223
+horizon_client::game::natural_spawning::SpawnScratch::stale  #16223
+horizon_mod_package::manifest::inject::Inject  #19576
+horizon_mod_package::manifest::inject::Kind  #19576
+horizon_client::game::Game<'_>::lod_blue_map  kind=field  #19554
+horizon_client_render::bluemap::BlueMap  kind=struct  #19554
+horizon_client_render::bluemap::Candidate  kind=struct  #19554
+horizon_client_render::bluemap::Change  kind=struct  #19554
+horizon_client_render::bluemap::Columns  kind=type  #19554
+horizon_client_render::bluemap::Inner  kind=struct  #19554
+horizon_client_render::bluemap::Key  kind=type  #19554
+horizon_client_render::bluemap::Lowres  kind=struct  #19554
+horizon_client_render::bluemap::MapInfo  kind=struct  #19554
+horizon_client_render::bluemap::Palette  kind=struct  #19554
+horizon_client_render::bluemap::Pixel  kind=struct  #19554
+horizon_client_render::bluemap::Server  kind=struct  #19554
+horizon_client_render::bluemap::Settings  kind=struct  #19554
+horizon_client_render::bluemap::Slot  kind=enum  #19554
+horizon_client_render::bluemap::State  kind=struct  #19554
+horizon_client_render::bluemap::Tile  kind=struct  #19554
+horizon_client::game::points  #19576
+horizon_client::game::points::host_side  #19576
+horizon_client::game::points::mirror_in  #19576
+horizon_client::game::points::mirror_out  #19576
+horizon_client::game::points::unconverted  #19576
+horizon_client::game::remote::Remote::state_id  #21318
+horizon_client::game::server_packs::Game<'_>::server_setting  #21320
+horizon_client_render::ui::NINE_SLICE  #13220
+horizon_client_render::ui::draw_sprite  #13220
+horizon_client_render::ui::nine_slice_metadata  #13220
+horizon_client::game::interactions::Game<'_>::interaction_hit  #15412
+horizon_client_render::font::TrueType::ids  kind=field  #20187
+horizon_client_render::audio::Stream  #16268
+horizon_client::game::Game<'_>::hud  #20196
+horizon_client::game::Game<'_>::hud_layers  #20196
+horizon_client::game::reused_hud_vertices  #20196
+horizon_client::game::store_hud_vertices  #20196
+horizon_client::game::functions::FnState::next_seq  kind=field  #20401
+horizon_client::game::functions::Scheduled  kind=struct  #20401
+horizon_client::game::functions::Scheduled::id  kind=field  #20401
+horizon_client::game::functions::Scheduled::seq  kind=field  #20401
+horizon_client::game::functions::Scheduled::time  kind=field  #20401
+horizon_client::game::banners::Game<'_>::banner_layers_at  #20193
+horizon_client::game::banners::layer_textures  #20193
+horizon_client::game::item_draw::Game<'_>::item_level  kind=method  #20192
+horizon_client::game::native_shaders::manifest_refused  #20601
+horizon_client::game::shader_packs::block_id_table  #20601
+horizon_client::game::native_replay::FileIdentity  kind=struct  #19246
+horizon_client::game::native_replay::FileIdentity::device  kind=field  #19246
+horizon_client::game::native_replay::FileIdentity::index  kind=field  #19246
+horizon_client::game::native_replay::FileIdentity::of  kind=method  #19246
+horizon_client::game::native_replay::ReplayOrigin::identity  kind=field  #19246
+horizon_client::game::replay::Replay::archive  kind=field  #19246
+horizon_client::game::replay::Replay::identity  kind=field  #19246
+horizon_client::game::studio::archive_unchanged  kind=fn  #19246
+horizon_client::game::studio::note_written  kind=fn  #19246
+horizon_client_render::gfx::Renderer::pack_atlas  #20466
+horizon_client_render::gfx::Renderer::pack_material_atlases  #20466
+horizon_client::game::creatures::mob_group::Group<M>::deferred  kind=field  #18420
+horizon_client::game::creatures::mob_islands::Foreign<'_>::defers  kind=field  #18420
+horizon_client::game::creatures::mob_islands::defers  kind=fn  #18420
+horizon_client::game::spear::Game<'_>::remote_sync_look  #16850
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::discard  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::id_assigned  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::install  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::parts_table  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::register  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::registered  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::replace  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::retire_extracted  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::slot  #16831
+horizon_client::game::native_entity_refs::dragon_parts_table::DragonSlot::table  #16831
+horizon_client::game::tnt::Game<'_>::prime_tnt_event_checked  #21954
+horizon_client::entry::horizon_look  #15407
+horizon_client_render::sprites::Sprites::decode_file  kind=method  #20091
+horizon_client_render::sprites::Sprites::decode_file_data  kind=method  #20091
+horizon_client_render::mesher::mod_geometry::Renderer  kind=struct  #19713
+horizon_client::game::native_hooks::Game<'_>::screen_menu  kind=method  #20038
+horizon_client::game::Game<'_>::realm_session  #15378
+horizon_client::game::extras::ExtrasState::reconnect  #15378
+horizon_client::game::extras::reconnect::Game<'_>::extras_connecting  #15378
+horizon_client::game::extras::reconnect::Game<'_>::extras_joined  #15378
+horizon_client::game::extras::reconnect::Game<'_>::extras_left  #15378
+horizon_client::game::extras::reconnect::Game<'_>::extras_retry  #15378
+horizon_client::game::extras::reconnect::Game<'_>::offer_reconnect  #15378
+horizon_client::game::extras::reconnect::Game<'_>::reconnect_after  #15378
+horizon_client::game::extras::reconnect::Game<'_>::server_address  #15378
+horizon_client::game::extras::reconnect::Game<'_>::server_is_lan  #15378
+horizon_client_lib::reconnect::Retry  #15378
+horizon_client_lib::reconnect::Tracker  #15378
+horizon_client::game::pad::Pads::player_replaced  #21747
+horizon_client::game::pad::Pads::health  kind=field  #21747
+horizon_client_input::gamepad::HealthWatch  kind=struct  #21747
+horizon_client::game::chat_filter  #21255
+horizon_client::game::chat_filter::BAN_REASON  #21255
+horizon_client::game::chat_filter::Game<'_>::chat_filter_command  #21255
+horizon_client::game::chat_filter::Game<'_>::chat_filter_events  #21255
+horizon_client::game::chat_filter::Game<'_>::chat_filter_text  #21255
+horizon_client::game::chat_filter::Game<'_>::chat_filtered  #21255
+horizon_client::game::chat_filter::Game<'_>::guest_mute_command  #21255
+horizon_client::game::chat_filter::Game<'_>::mute  #21255
+horizon_client::game::chat_filter::Game<'_>::mute_command  #21255
+horizon_client::game::chat_filter::Game<'_>::unmute  #21255
+horizon_client::game::chat_filter::MUTE_COMMANDS  #21255
+horizon_client::game::chat_filter::MUTE_LEVEL  #21255
+horizon_client::game::chat_filter::MUTE_USAGES  #21255
+horizon_client::game::chat_filter::Reply  #21255
+horizon_client::game::chat_filter::Reply::0  #21255
+horizon_client::game::chat_filter::Reply::already_banned  #21255
+horizon_client::game::chat_filter::Reply::duration  #21255
+horizon_client::game::chat_filter::Reply::no_player  #21255
+horizon_client::game::chat_filter::Reply::tag  #21255
+horizon_client::game::chat_filter::Reply::text  #21255
+horizon_client::game::chat_filter::Reply::translated  #21255
+horizon_client::game::chat_filter::Reply::translation  #21255
+horizon_client::game::chat_filter::Reply::with_reason  #21255
+horizon_client::game::chat_filter::mute_time  #21255
+horizon_client_lib::lan::hub::HostEvent::ChatFiltered::action  #21255
+horizon_client_lib::lan::hub::HostEvent::ChatFiltered::count  #21255
+horizon_client_lib::lan::hub::HostEvent::ChatFiltered::name  #21255
+horizon_client_lib::lan::hub::HostEvent::ChatFiltered::place  #21255
+horizon_client_lib::lan::hub::HostEvent::ChatFiltered::sender  #21255
+horizon_client_lib::lan::hub::HostEvent::ChatFiltered::text  #21255
+horizon_client_lib::lan::hub::chat_filter  #21255
+horizon_client::game::dedicated::ban_date  #20865
+horizon_client::game::dedicated::Lists::can_login  #21259
+horizon_client::game::dedicated::ip_ban_key  #21259
+horizon_client::game::dedicated::load_mutes  #21268
+horizon_client::game::mutes  #21268
+horizon_client::game::mutes::Game<'_>::command_allowed_if_muted  #21268
+horizon_client::game::mutes::Game<'_>::guest_mute_command  #21268
+horizon_client::game::mutes::Game<'_>::mute  #21268
+horizon_client::game::mutes::Game<'_>::mute_command  #21268
+horizon_client::game::mutes::Game<'_>::unmute  #21268
+horizon_client::game::mutes::MUTE_COMMANDS  #21268
+horizon_client::game::mutes::MUTE_LEVEL  #21268
+horizon_client::game::mutes::MUTE_USAGES  #21268
+horizon_client::game::mutes::Reply  #21268
+horizon_client::game::mutes::Reply::0  #21268
+horizon_client::game::mutes::Reply::already_banned  #21268
+horizon_client::game::mutes::Reply::duration  #21268
+horizon_client::game::mutes::Reply::no_player  #21268
+horizon_client::game::mutes::Reply::tag  #21268
+horizon_client::game::mutes::Reply::text  #21268
+horizon_client::game::mutes::Reply::translated  #21268
+horizon_client::game::mutes::Reply::translation  #21268
+horizon_client::game::mutes::Reply::with_reason  #21268
+horizon_client::game::mutes::mute_time  #21268
+horizon_client_lib::lan::hub::Hub::mutes  #21268
+horizon_client_lib::lan::hub::mutes  #21268
+horizon_server_files::mutes::Mute  #21268
+horizon_server_files::mutes::MuteList  #21268
+horizon_server_files::mutes::MUTES_FILE  #21268
+horizon_client::game::tempban  #21268
+horizon_client::game::tempban::Game<'_>::guest_tempban_command  #21268
+horizon_client::game::tempban::Game<'_>::tempban  #21268
+horizon_client::game::tempban::Game<'_>::tempban_command  #21268
+horizon_client::game::tempban::Reply  #21268
+horizon_client::game::tempban::Reply::0  #21268
+horizon_client::game::tempban::Reply::already_banned  #21268
+horizon_client::game::tempban::Reply::duration  #21268
+horizon_client::game::tempban::Reply::no_player  #21268
+horizon_client::game::tempban::Reply::tag  #21268
+horizon_client::game::tempban::Reply::text  #21268
+horizon_client::game::tempban::Reply::translated  #21268
+horizon_client::game::tempban::Reply::translation  #21268
+horizon_client::game::tempban::Reply::with_reason  #21268
+horizon_client::game::tempban::Request  #21268
+horizon_client::game::tempban::Request<'_>::millis  #21268
+horizon_client::game::tempban::Request<'_>::name  #21268
+horizon_client::game::tempban::Request<'_>::reason  #21268
+horizon_client::game::tempban::TEMPBAN_COMMANDS  #21268
+horizon_client::game::tempban::TEMPBAN_LEVEL  #21268
+horizon_client::game::tempban::add_ban  #21268
+horizon_client::game::tempban::ban_and_kick  #21268
+horizon_client::game::tempban::entry  #21268
+horizon_client::game::tempban::moderation_commands  #21268
+horizon_client::game::tempban::parse  #21268
+horizon_client::game::tempban::success_reply  #21268
+horizon_client::game::tempban::timed_bans  #21268
+horizon_client::game::native_server::registered_commands::NativeCommandState::builtin_yields  #21268
+horizon_server_files::duration::DurationUnit  #21268
+horizon_server_files::duration::duration_parts  #21268
+horizon_server_files::duration::parse_duration  #21268
+horizon_client::game::closest_space::closest_space_nudge  #21543
+horizon_client::game::prediction::close  #21543
+horizon_client::game::prediction::entity_near  #21543
+horizon_client::game::prediction::excused  #21543
+horizon_client::game::prediction::player_near  #21543
+horizon_client::game::native_feature_types::FLAGS_WARNED  #21607
+horizon_client_render::gfx::Renderer::mesh_visible_scratch  kind=field  #11045
+horizon_client_lib::mobs::villager_brain::B::UseBonemeal::repick  kind=field  #21952
+horizon_client::game::win::Win::frame  kind=field  #21821
+horizon_client::game::resource_load::GameplayTables::behaviour_json  kind=field  #21237
+horizon_client::game::resource_load::GameplayTables::gameplay_projection  kind=field  #21237
+horizon_client::game::mob_gear::MAX_COST_SPAN  #21724
+horizon_client::game::mob_gear::MIN_COST  #21724
+horizon_client::game::split::NEW_WINDOW  #21888
+horizon_client::game::split::WINDOW_1  #21888
+horizon_client::game::functions::Game<'_>::datapack_settings_path  #20830
+horizon_client::game::functions::Game<'_>::save_datapack_settings  #20830
+horizon_client::game::end::GATEWAY_RADIUS  #20802
+horizon_client::game::end::GATEWAY_Y  #20802
+horizon_client::game::end::Game<'_>::first_gateway  #20802
+horizon_client::game::lan_far::BACKLOG  #21227
+horizon_client::game::lan_far::Game<'_>::flush_far_terrain  #21227
+horizon_client::game::lan_far::Game<'_>::guest_far_terrain  #21227
+horizon_client::game::lan_far::send  #21227
+horizon_client_lib::lan::far::Brake  #21227
+horizon_client_lib::lod_net::server::Pool  #21227
+horizon_client_lib::crafting::Facts  #21894
+horizon_world::item_defaults::Prototypes  #21894
+horizon_client::game::server_travel::HEIGHT  #21928
+horizon_client::game::server_travel::WIDTH  #21928
+horizon_client::game::vehicle_teleport::Game<'_>::cart_dismount_point  #22050
+horizon_client::game::vehicle_teleport::Game<'_>::horse_dismount_mobs  #22050
+horizon_client::game::vehicle_teleport::Game<'_>::horse_dismount_point  #22050
+horizon_client::game::names::Game<'_>::styled_name_tag_quads  kind=method  #22037
+horizon_client_render::gfx::surface_setup::mesh_shader::PreparedChunk  kind=struct  #11045
+horizon_client_render::gfx::surface_setup::mesh_shader::PreparedChunks  kind=enum  #11045
+horizon_client_render::gfx::surface_setup::mesh_shader::PreparedPass  kind=struct  #11045
+horizon_client_render::gfx::surface_setup::mesh_shader::MeshShaderConfig  kind=struct  #11045
+horizon_client::game::remote_mob_use::dye_color  kind=fn  #22244
+horizon_client::game::sulfur_cubes::Game<'_>::burning_arrow_primes  #22447
+horizon_client::game::deflect::attackable  #22416
+horizon_client::game::deflect::redirectable  #22416
+horizon_client::game::explosion::redirectable_projectile_kind  #22416
+horizon_client::game::lan_actions::attack_checks::arrow_attackable  #22416
+horizon_client::game::creatures::pickable_projectile_hitboxes_into  #22416
+horizon_client::game::armor_stands::Game<'_>::first_shulker_join  #22986
+horizon_client::game::remote_camera::CameraEntities<'_>::holds  #23269
+horizon_client::game::campfire::Game<'_>::campfire_result_enabled  kind=method  #23371
+horizon_client::game::dragon::Dragon::hurt_part_from  cfg=  #22721
+horizon_client_render::gfx::MeshFacts<'_>::translucent  kind=field  #20493
+horizon_client::game::pick_entity::Game<'_>::entity_pick_result  #22774
+horizon_client::game::recipe_book::CHECK_REFRESHES  #22539
+horizon_client::game::recipe_book::CheckAnswer::refreshes  kind=field  #22539
+horizon_client::game::native_entity_invulnerable::Game<'_>::saved_invulnerable_flag  #22673
+horizon_client::game::native_entity_invulnerable::Game<'_>::set_saved_invulnerable_flag  #22673
+horizon_client::game::native_entity_state::Body::Other::0  #22673

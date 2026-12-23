@@ -1,0 +1,2373 @@
+//! What the configuration phase sends: the synchronized registries (names in
+//! network order, with their data for clients that do not know the vanilla
+//! pack) and the tags of every registry, loaded from the prepared resources
+//! (`data/minecraft/...`) and the registries report.
+use crate::chunk::LevelShapes;
+use horizon_core::nbt::{JavaString, Tag};
+use horizon_protocol::{
+    entity_data,
+    packets::configuration::{RegistryData, RegistryEntry, RegistryTags, TagEntry, UpdateTags},
+    registry::{Builtin, Dynamic},
+};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+/// RegistryDataLoader.SYNCHRONIZED_REGISTRIES, in vanilla's order.
+pub const SYNCHRONIZED: &[&str] = &[
+    "minecraft:worldgen/biome",
+    "minecraft:chat_type",
+    "minecraft:trim_pattern",
+    "minecraft:trim_material",
+    "minecraft:wolf_variant",
+    "minecraft:wolf_sound_variant",
+    "minecraft:pig_variant",
+    "minecraft:pig_sound_variant",
+    "minecraft:frog_variant",
+    "minecraft:cat_variant",
+    "minecraft:cat_sound_variant",
+    "minecraft:cow_sound_variant",
+    "minecraft:cow_variant",
+    "minecraft:chicken_sound_variant",
+    "minecraft:chicken_variant",
+    "minecraft:zombie_nautilus_variant",
+    "minecraft:painting_variant",
+    "minecraft:sulfur_cube_archetype",
+    "minecraft:dimension_type",
+    "minecraft:damage_type",
+    "minecraft:banner_pattern",
+    "minecraft:enchantment",
+    "minecraft:jukebox_song",
+    "minecraft:instrument",
+    "minecraft:test_environment",
+    "minecraft:test_instance",
+    "minecraft:dialog",
+    "minecraft:world_clock",
+    "minecraft:timeline",
+    "minecraft:decorated_pot_pattern",
+    "minecraft:block_transformer",
+    "minecraft:worldgen/block_state_provider",
+];
+
+/// Append validated load declarations after vanilla, preserving its numeric IDs.
+/// Both the LAN server and a client's prepared built-ins use this same ordering.
+pub fn with_custom_stats(mut builtin: Builtin) -> Builtin {
+    let custom = mod_api::__private::custom_stat_declarations();
+    if !custom.is_empty() {
+        let ids = builtin
+            .registries
+            .entry("minecraft:custom_stat".into())
+            .or_default();
+        let mut names = std::mem::take(&mut ids.names);
+        for id in custom {
+            if !names.contains(id) {
+                names.push(id.clone());
+            }
+        }
+        *ids = horizon_protocol::registry::Ids::from_names(names);
+    }
+    builtin
+}
+pub const BIOME_REGISTRY: &str = "minecraft:worldgen/biome";
+/// The table a client plays a server with: `known`, the biomes of the
+/// server's biome registry that it lacks built from their data, and the ones
+/// it has whose data differs from its own file (a pack's or a mod's
+/// replacement) replaced, keeping their ids; None when there are none.
+pub fn client_biomes(
+    known: &crate::biome::Biomes,
+    registry: &[(String, Option<Tag>)],
+) -> Option<crate::biome::Biomes> {
+    let files: Vec<(&str, Value)> = registry
+        .iter()
+        .filter_map(|(name, data)| {
+            let json = crate::scoreboard::tag_to_json(data.as_ref()?);
+            // Both sides through the NBT form: it turns 0.8 into the float it is sent as.
+            let same = known
+                .builtin_file(name)
+                .is_some_and(|own| crate::scoreboard::tag_to_json(&json_to_nbt(own)) == json);
+            (!same).then_some((name.as_str(), json))
+        })
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    log::info!(
+        "Horizon: the server has {} biomes the game lacks or changes",
+        files.len()
+    );
+    Some(known.with_packs(files.iter().map(|(n, v)| (*n, v))))
+}
+/// KnownPack.vanilla("core") for this version.
+pub const CORE_PACK: (&str, &str, &str) = ("minecraft", "core", horizon_protocol::GAME_VERSION);
+
+/// Synchronized registries a world's data packs add entries to (or replace
+/// them in). The others stay the game's own: Horizon's gameplay reads them
+/// from the prepared resources only.
+/// Item stacks carry enchantments and trim holders by the ids in these registries.
+const PACK_REGISTRIES: &[&str] = &[
+    "minecraft:banner_pattern",
+    "minecraft:dialog",
+    "minecraft:dimension_type",
+    "minecraft:enchantment",
+    "minecraft:instrument",
+    "minecraft:painting_variant",
+    "minecraft:trim_material",
+    "minecraft:trim_pattern",
+];
+
+/// A registry's entries from the resource root's namespaces other than
+/// `minecraft` (`data/<ns>/<dir>/`): content mods' own, marked as no client's.
+fn mod_entries(resources: &Path, dir: &str, entries: &mut Vec<((String, String), Value, bool)>) {
+    let namespaces = horizon_world::json_folder::namespaces(&resources.join("data"));
+    for ns in namespaces.into_iter().filter(|ns| ns != "minecraft") {
+        let mut found = BTreeMap::new();
+        walk(
+            &resources.join("data").join(&ns).join(dir),
+            &mut found,
+            dir == "enchantment",
+        );
+        entries.extend(found.into_iter().map(|(p, v)| ((ns.clone(), p), v, true)));
+    }
+}
+
+/// A data-driven registry: entry names in network order and their NBT.
+#[derive(Clone)]
+struct Entries {
+    names: Vec<String>,
+    data: Vec<Tag>,
+    /// The entry comes from a world's data pack, which no client knows, so
+    /// its data is always sent.
+    from_pack: Vec<bool>,
+}
+
+/// The damage registry already bound for gameplay at world entry. Keeping
+/// only these entries lets unrelated pack data remain lazy until a hub needs it.
+pub struct FrozenDamage(Entries);
+
+impl FrozenDamage {
+    pub fn new(
+        catalog: &horizon_world::damage_source::Catalog,
+        overlay: &horizon_world::loot::PackOverlay<'_>,
+    ) -> Self {
+        let packed: HashSet<_> = overlay.kind("damage_type").map(|(id, _)| id).collect();
+        let mut definitions: Vec<_> = catalog.entries().map(|(_, d)| d).collect();
+        definitions.sort_by_cached_key(|d| {
+            let (ns, path) = d.name.split_once(':').expect("canonical damage identifier");
+            (format!("{path}.json"), ns.to_owned())
+        });
+        Self(Entries {
+            names: definitions.iter().map(|d| d.name.clone()).collect(),
+            data: definitions.iter().map(|d| d.to_nbt()).collect(),
+            from_pack: definitions
+                .iter()
+                .map(|d| !d.name.starts_with("minecraft:") || packed.contains(d.name.as_str()))
+                .collect(),
+        })
+    }
+}
+
+pub struct SyncData {
+    pub content_identity: Option<[u8; 32]>,
+    pub builtin: Builtin,
+    /// Entry names per synchronized registry (for id lookups).
+    pub dynamic: Dynamic,
+    registries: Vec<(String, Entries)>,
+    pub tags: UpdateTags,
+    /// The tags made for synced enchantments' resolved sets too large to send as lists
+    /// (`holder_sets::expand_enchantments`): sent with `tags`, kept with `registries`.
+    bound_tags: Vec<holder_sets::BoundTag>,
+    pub features: Vec<String>,
+    /// Vanilla's command tree (the commands report), when found.
+    pub commands: Option<super::commands::CommandTree>,
+    /// ClientboundUpdateRecipesPacket's payload.
+    pub recipes: Vec<u8>,
+    /// A remote player's stonecutter table, made with `recipes`
+    /// (`recipes::remote_stonecutting`).
+    pub stonecutting: std::sync::Arc<[crate::stations::Stonecutting]>,
+    pub advancements: super::advancements::ServerAdvancements,
+    /// The registry ids of the particle types effects show, looked up once (`effect_meta`).
+    effect_particle_ids: std::sync::Mutex<super::effect_meta::ParticleTypeIds>,
+}
+
+use crate::crafting::qualified;
+
+/// Every `*.json` under `dir`, as (path without extension relative to dir, value), sorted;
+/// a file that can't be read or doesn't parse is left out. Through `json_folder`: from the
+/// prepared data file, and read once for the tables a load builds from the same folder.
+fn walk(dir: &Path, out: &mut BTreeMap<String, Value>, enchantment: bool) {
+    let Ok(folder) = horizon_world::json_folder::read(dir) else {
+        return;
+    };
+    for file in &folder.files {
+        let bytes = file.bytes().unwrap_or_default();
+        let value = if enchantment {
+            horizon_world::json_folder::enchantment_definition(
+                bytes,
+                &dir.join(format!("{}.json", file.name)),
+            )
+        } else {
+            serde_json::from_slice::<Value>(bytes).ok()
+        };
+        if let Some(value) = value {
+            out.insert(file.name.clone(), value);
+        }
+    }
+}
+
+fn valid_resource_id(s: &str) -> bool {
+    match s.split_once(':') {
+        Some((ns, path)) => {
+            horizon_core::level_id::valid_level_namespace(ns)
+                && horizon_core::level_id::valid_level_path(path)
+        }
+        None => horizon_core::level_id::valid_level_path(s),
+    }
+}
+
+fn valid_text_component(value: &Value) -> bool {
+    // Vanilla `ComponentSerialization.CODEC`: a string, a non-empty list of
+    // components, or a contents record (never an empty list or object).
+    match value {
+        Value::String(_) => true,
+        Value::Array(items) => !items.is_empty() && items.iter().all(valid_text_component),
+        Value::Object(map) => !map.is_empty(),
+        _ => false,
+    }
+}
+
+/// A JSON number vanilla's `Codec.INT` accepts: an integer, or a float with
+/// no fractional part (`2.0`).
+fn json_int(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .or_else(|| match value.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() < 9.0e18 => Some(f as i64),
+            _ => None,
+        })
+}
+
+fn validate_painting_variant(value: &Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "painting_variant must be a JSON object".to_owned())?;
+    if !obj
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .is_some_and(valid_resource_id)
+    {
+        return Err("painting_variant requires a valid asset_id".to_owned());
+    }
+    let width = json_int(obj.get("width"))
+        .ok_or_else(|| "painting_variant requires an integer width".to_owned())?;
+    if !(1..=16).contains(&width) {
+        return Err(format!(
+            "painting_variant width {width} out of range 1..=16"
+        ));
+    }
+    let height = json_int(obj.get("height"))
+        .ok_or_else(|| "painting_variant requires an integer height".to_owned())?;
+    if !(1..=16).contains(&height) {
+        return Err(format!(
+            "painting_variant height {height} out of range 1..=16"
+        ));
+    }
+    if let Some(title) = obj.get("title")
+        && !valid_text_component(title)
+    {
+        return Err("painting_variant title must be a text component".to_owned());
+    }
+    if let Some(author) = obj.get("author")
+        && !valid_text_component(author)
+    {
+        return Err("painting_variant author must be a text component".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_instrument(value: &Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "instrument must be a JSON object".to_owned())?;
+    match obj.get("sound_event") {
+        Some(Value::String(s)) if valid_resource_id(s) => {}
+        Some(Value::Object(sound)) => {
+            if !sound
+                .get("sound_id")
+                .and_then(Value::as_str)
+                .is_some_and(valid_resource_id)
+            {
+                return Err("instrument sound_event requires a valid sound_id".to_owned());
+            }
+            // Vanilla `SoundEvent.DIRECT_CODEC`: `range` is a lenient optional
+            // float with no positivity bound.
+            if let Some(range) = sound.get("range")
+                && !range.as_f64().is_some_and(|r| r.is_finite())
+            {
+                return Err("instrument sound_event range must be a number".to_owned());
+            }
+        }
+        _ => return Err("instrument requires a valid sound_event".to_owned()),
+    }
+    // Vanilla `Instrument.DIRECT_CODEC`: `use_duration` is NON_NEGATIVE_FLOAT.
+    if !obj
+        .get("use_duration")
+        .and_then(Value::as_f64)
+        .is_some_and(|d| d.is_finite() && d >= 0.0)
+    {
+        return Err("instrument requires a non-negative use_duration".to_owned());
+    }
+    if let Some(damage) = obj.get("durability_damage")
+        && !json_int(Some(damage)).is_some_and(|d| d >= 0)
+    {
+        return Err("instrument durability_damage must be a non-negative integer".to_owned());
+    }
+    if !obj
+        .get("range")
+        .and_then(Value::as_f64)
+        .is_some_and(|r| r.is_finite() && r > 0.0)
+    {
+        return Err("instrument requires a positive range".to_owned());
+    }
+    if !obj.get("description").is_some_and(valid_text_component) {
+        return Err("instrument requires a description text component".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_banner_pattern(value: &Value) -> Result<(), String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "banner_pattern must be a JSON object".to_owned())?;
+    if !obj
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .is_some_and(valid_resource_id)
+    {
+        return Err("banner_pattern requires a valid asset_id".to_owned());
+    }
+    // Vanilla `BannerPattern.DIRECT_CODEC`: plain `Codec.STRING`, so an
+    // empty translation key is loaded.
+    if obj.get("translation_key").and_then(Value::as_str).is_none() {
+        return Err("banner_pattern requires a translation_key".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_pack_entry(dir: &str, value: &Value) -> Result<(), String> {
+    match dir {
+        "painting_variant" => validate_painting_variant(value),
+        "instrument" => validate_instrument(value),
+        "banner_pattern" => validate_banner_pattern(value),
+        _ => {
+            if !value.is_object() {
+                return Err(format!("{dir} must be a JSON object"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A synchronized registry's entries from the world's data packs (`<dir>/`
+/// files, the top pack's for each id) over the game's own. Each entry is
+/// ((namespace, path), JSON, from a pack); `file_order` sorts them.
+/// Broken pack files are collected in `refusals` so callers can report all
+/// registry decode failures together.
+fn pack_entries(
+    dir: &str,
+    overlay: &horizon_world::loot::PackOverlay,
+    entries: &mut Vec<((String, String), Value, bool)>,
+    refusals: &mut Vec<String>,
+) {
+    for (id, files) in overlay.kind(dir) {
+        let Some((ns, path)) = id.split_once(':') else {
+            continue;
+        };
+        let top = horizon_world::loot::PackOverlay::top(files);
+        let value = match serde_json::from_slice::<Value>(top) {
+            Ok(value) => value,
+            Err(e) => {
+                refusals.push(format!("{dir} {id}: {e}"));
+                continue;
+            }
+        };
+        let key = (ns.to_owned(), path.to_owned());
+        if !overlay.conditions.allows_id(&value, dir, id) {
+            // The winning pack file is disabled, so the lower definition it
+            // overrides must not resurface.
+            entries.retain(|(k, ..)| *k != key);
+            continue;
+        }
+        if let Err(e) = validate_pack_entry(dir, &value) {
+            refusals.push(format!("{dir} {id}: {e}"));
+            continue;
+        }
+        match entries.iter_mut().find(|(k, ..)| *k == key) {
+            Some(entry) => {
+                entry.1 = value;
+                entry.2 = true;
+            }
+            None => entries.push((key, value, true)),
+        }
+    }
+}
+
+/// The mods' dimension types, below the packs': the overworld's with the
+/// mod's fields over it. No client knows them, so their data is always sent.
+fn mod_dimension_types(
+    mods: &[horizon_world::worldgen::overrides::ModDimension],
+    entries: &mut Vec<((String, String), Value, bool)>,
+) {
+    let overworld = entries
+        .iter()
+        .find(|((ns, path), ..)| ns == "minecraft" && path == "overworld")
+        .map(|(_, value, _)| value.clone());
+    for dimension in mods {
+        let Some((ns, path)) = dimension.id.split_once(':') else {
+            continue;
+        };
+        let mut value = overworld
+            .clone()
+            .unwrap_or_else(|| Value::Object(<_>::default()));
+        let fields = serde_json::from_str::<Value>(&dimension.dimension_type);
+        if let (Some(value), Ok(Value::Object(mut fields))) = (value.as_object_mut(), fields) {
+            // The mod's attributes go over the Overworld's one by one, not in place of its sky
+            // and fog attributes.
+            let own = fields.remove("attributes");
+            value.extend(fields);
+            match (value.get_mut("attributes"), own) {
+                (Some(Value::Object(base)), Some(Value::Object(own))) => base.extend(own),
+                (_, Some(own)) => {
+                    value.insert("attributes".into(), own);
+                }
+                _ => {}
+            }
+        }
+        entries.push(((ns.to_owned(), path.to_owned()), value, true));
+    }
+}
+
+/// ResourceManagerRegistryLoadTask.load: the entries register sorted by the
+/// file `Identifier` FileToIdConverter.listMatchingResources keys them by
+/// (`<dir>/<path>.json`), path first, then namespace (Identifier.compareTo).
+/// The `.json` counts: `x-y` comes before `x`, as `-` sorts before `.`.
+fn file_order<T>(entries: &mut [((String, String), T, bool)]) {
+    entries.sort_by_cached_key(|((ns, path), ..)| (format!("{path}.json"), ns.clone()));
+}
+
+/// A biome file as clients are sent it (`Biome.NETWORK_CODEC`): its climate,
+/// the attributes clients get (`EnvironmentAttributeMap.NETWORK_CODEC`) and
+/// its effects. Its features, carvers and the attributes of gameplay stay on
+/// the server.
+fn network_biome(biome: &Value) -> Value {
+    let mut sent = serde_json::Map::new();
+    let climate = [
+        "has_precipitation",
+        "temperature",
+        "temperature_modifier",
+        "downfall",
+    ];
+    for key in climate.into_iter().chain(["effects"]) {
+        if let Some(value) = biome.get(key) {
+            sent.insert(key.into(), value.clone());
+        }
+    }
+    let attributes: serde_json::Map<String, Value> = biome
+        .get("attributes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| {
+            horizon_world::environment_attributes::attribute(id).is_some_and(|a| a.synced())
+        })
+        .map(|(id, entry)| (id.clone(), entry.clone()))
+        .collect();
+    if !attributes.is_empty() {
+        sent.insert("attributes".into(), Value::Object(attributes));
+    }
+    Value::Object(sent)
+}
+
+/// A JSON value as the NBT that vanilla's NbtOps would produce from the codec
+/// (integers are ints, other numbers doubles, booleans bytes).
+pub fn json_to_nbt(v: &Value) -> Tag {
+    match v {
+        Value::Null => Tag::compound(Vec::<(&str, Tag)>::new()),
+        Value::Bool(b) => Tag::Byte(i8::from(*b)),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => match i32::try_from(i) {
+                Ok(i) => Tag::Int(i),
+                Err(_) => Tag::Long(i),
+            },
+            None => Tag::Double(n.as_f64().unwrap_or(0.0).to_bits()),
+        },
+        Value::String(s) => Tag::String(JavaString::from(s.as_str())),
+        Value::Array(a) => Tag::List(a.iter().map(json_to_nbt).collect()),
+        Value::Object(o) => Tag::compound(o.iter().map(|(k, v)| (k.as_str(), json_to_nbt(v)))),
+    }
+}
+
+/// A component's JSON as NbtOps writes it. A list whose elements differ in type
+/// (translation arguments mixing numbers and components) stays one list: the NBT
+/// writer wraps each element that isn't a compound under the empty key, as
+/// `ListTag.wrapIfNeeded` does, so wrapping it here too would leave the client a
+/// `{"": 1}` argument it cannot read.
+pub fn component_nbt(v: &Value) -> Tag {
+    match v {
+        Value::Array(a) => Tag::List(a.iter().map(component_nbt).collect()),
+        Value::Object(o) => Tag::compound(o.iter().map(|(k, v)| (k.as_str(), component_nbt(v)))),
+        other => json_to_nbt(other),
+    }
+}
+
+impl SyncData {
+    /// No registries, tags or recipes: enough for tests of the login phase.
+    pub fn empty() -> Self {
+        Self {
+            effect_particle_ids: Default::default(),
+            builtin: Builtin::default(),
+            dynamic: Dynamic::default(),
+            registries: Vec::new(),
+            tags: UpdateTags {
+                registries: Vec::new(),
+            },
+            bound_tags: Vec::new(),
+            features: Vec::new(),
+            commands: None,
+            recipes: Vec::new(),
+            stonecutting: Default::default(),
+            advancements: super::advancements::ServerAdvancements::load(
+                Path::new(""),
+                &horizon_world::loot::PackOverlay::NONE,
+                BTreeMap::new(),
+                HashMap::new(),
+            ),
+            content_identity: None,
+        }
+    }
+    pub fn load(
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        defaults: &horizon_world::item_defaults::ItemDefaults,
+        sources: &crate::crafting::ResolvedSources,
+    ) -> Result<Self, String> {
+        Self::load_with(resources, overlay, None, defaults, sources)
+    }
+
+    /// `load` with the open world's biomes: when its data packs added or
+    /// replaced some, the biome registry is that table's, in its order.
+    pub fn load_with(
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        biomes: Option<&crate::biome::Biomes>,
+        defaults: &horizon_world::item_defaults::ItemDefaults,
+        sources: &crate::crafting::ResolvedSources,
+    ) -> Result<Self, String> {
+        Self::load_with_kept(resources, overlay, biomes, None, defaults, sources)
+    }
+
+    /// Reload tags and reloadable data against the registries frozen at open.
+    pub fn reload(
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        kept: &Self,
+        defaults: &horizon_world::item_defaults::ItemDefaults,
+        sources: &crate::crafting::ResolvedSources,
+    ) -> Result<Self, String> {
+        Self::load_with_kept(resources, overlay, None, Some(kept), defaults, sources)
+    }
+
+    /// Load reloadable data with frozen synchronized registries; an explicit
+    /// biome table supplies the world's already-loaded biome registry.
+    pub fn load_with_kept(
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        biomes: Option<&crate::biome::Biomes>,
+        kept: Option<&Self>,
+        defaults: &horizon_world::item_defaults::ItemDefaults,
+        sources: &crate::crafting::ResolvedSources,
+    ) -> Result<Self, String> {
+        Self::load_with_frozen(
+            resources, overlay, biomes, kept, None, false, defaults, sources,
+        )
+    }
+
+    /// [`Self::load_with_kept`] over the packs `kept` was itself loaded with (a world's own
+    /// biomes or flags over the data its packs gave): the recipes and advancements, read
+    /// from the same files, are `kept`'s rather than read again (~0.7 s with a large modpack).
+    pub fn load_over(
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        biomes: Option<&crate::biome::Biomes>,
+        kept: &Self,
+        defaults: &horizon_world::item_defaults::ItemDefaults,
+        sources: &crate::crafting::ResolvedSources,
+    ) -> Result<Self, String> {
+        Self::load_with_frozen(
+            resources,
+            overlay,
+            biomes,
+            Some(kept),
+            None,
+            true,
+            defaults,
+            sources,
+        )
+    }
+
+    /// First lazy load after world entry: damage definitions are the same
+    /// snapshot gameplay uses, even if `/reload` happened before the first hub.
+    pub fn load_with_frozen_damage(
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        damage: &FrozenDamage,
+        defaults: &horizon_world::item_defaults::ItemDefaults,
+        sources: &crate::crafting::ResolvedSources,
+    ) -> Result<Self, String> {
+        Self::load_with_frozen(
+            resources,
+            overlay,
+            None,
+            None,
+            Some(damage),
+            false,
+            defaults,
+            sources,
+        )
+    }
+
+    fn load_with_frozen(
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        biomes: Option<&crate::biome::Biomes>,
+        kept: Option<&Self>,
+        damage: Option<&FrozenDamage>,
+        same_files: bool,
+        defaults: &horizon_world::item_defaults::ItemDefaults,
+        sources: &crate::crafting::ResolvedSources,
+    ) -> Result<Self, String> {
+        use crate::spans::startup;
+        let registries_step = startup::step("sync.registries");
+        let builtin = with_custom_stats(
+            Builtin::find(resources)
+                .and_then(|p| Builtin::load(&p).ok())
+                .ok_or("registries.json not found next to the resources")?,
+        );
+        let root: PathBuf = resources.join("data/minecraft");
+        let mut registries = Vec::new();
+        let mut pack_refusals = Vec::new();
+        let mut dynamic = Dynamic {
+            custom_components: horizon_protocol::item::custom::entries().next().is_some(),
+            ..Default::default()
+        };
+        // The tags made for enchantments' resolved sets: kept with the registries they name.
+        let mut bound_tags = kept.map(|kept| kept.bound_tags.clone()).unwrap_or_default();
+        for key in SYNCHRONIZED {
+            if let Some(kept) = kept.filter(|_| *key != BIOME_REGISTRY || biomes.is_none()) {
+                if let Some((_, entries)) = kept.registries.iter().find(|(name, _)| name == key) {
+                    dynamic
+                        .registries
+                        .insert((*key).into(), kept.dynamic.registries[*key].clone());
+                    registries.push(((*key).into(), entries.clone()));
+                }
+                continue;
+            }
+            if *key == "minecraft:damage_type"
+                && let Some(damage) = damage
+            {
+                dynamic.registries.insert(
+                    (*key).into(),
+                    damage
+                        .0
+                        .names
+                        .iter()
+                        .map(|name| (name.clone(), None))
+                        .collect(),
+                );
+                registries.push(((*key).into(), damage.0.clone()));
+                continue;
+            }
+            let path = key.trim_start_matches("minecraft:");
+            let mut found = BTreeMap::new();
+            walk(
+                &root.join(path),
+                &mut found,
+                *key == "minecraft:enchantment",
+            );
+            let mut entries: Vec<_> = found
+                .into_iter()
+                .map(|(p, v)| (("minecraft".to_owned(), p), v, false))
+                .collect();
+            if *key == "minecraft:enchantment" {
+                mod_entries(resources, path, &mut entries);
+            }
+            let mut damage_entries = None;
+            if *key == "minecraft:damage_type" {
+                // Validate the actual resource bytes before publishing any
+                // registry data. Small tools can supply just these files,
+                // without the gameplay-only exported damage catalog.
+                let mut files = horizon_world::damage_source::resource_files(resources, path)
+                    .map_err(|e| e.to_string())?;
+                let packed: HashSet<_> = overlay.kind(path).map(|(id, _)| id).collect();
+                for (id, versions) in overlay.kind(path) {
+                    files.insert(
+                        id.into(),
+                        horizon_world::loot::PackOverlay::top(versions).to_vec(),
+                    );
+                }
+                let mut decoded = Vec::new();
+                for (id, bytes) in files {
+                    // Only the load conditions are decoded as a `Value`: the definition's own
+                    // parser accepts numbers `Value` refuses (an exhaustion of `1e400` is
+                    // infinity, as in vanilla), so the whole file must not go through it.
+                    let top: BTreeMap<String, &serde_json::value::RawValue> =
+                        match serde_json::from_slice(&bytes) {
+                            Ok(top) => top,
+                            Err(e) => {
+                                pack_refusals.push(format!("damage type {id}: {e}"));
+                                continue;
+                            }
+                        };
+                    let conditions = match top
+                        .get("neoforge:conditions")
+                        .map(|raw| serde_json::from_str::<Value>(raw.get()))
+                        .transpose()
+                    {
+                        Ok(conditions) => conditions,
+                        Err(e) => {
+                            pack_refusals.push(format!("damage type {id}: {e}"));
+                            continue;
+                        }
+                    };
+                    let conditions = serde_json::json!({ "neoforge:conditions": conditions.unwrap_or(Value::Null) });
+                    if !overlay.conditions.allows_id(&conditions, path, &id) {
+                        continue;
+                    }
+                    let definition =
+                        match horizon_world::damage_source::Definition::from_json(&id, &bytes) {
+                            Ok(definition) => definition,
+                            Err(e) => {
+                                pack_refusals.push(format!("damage type {id}: {e}"));
+                                continue;
+                            }
+                        };
+                    let Some((ns, p)) = id.split_once(':') else {
+                        pack_refusals.push(format!("damage type {id}: invalid damage identifier"));
+                        continue;
+                    };
+                    decoded.push((
+                        (ns.into(), p.into()),
+                        definition.to_nbt(),
+                        ns != "minecraft" || packed.contains(id.as_str()),
+                    ));
+                }
+                damage_entries = Some(decoded);
+            } else if PACK_REGISTRIES.contains(key) {
+                // A pack's filter hides the root's own entries.
+                entries.retain(|((ns, p), _, _)| !overlay.hides(ns, &format!("{path}/{p}.json")));
+                if *key == "minecraft:dimension_type" {
+                    mod_dimension_types(
+                        horizon_world::worldgen::overrides::mod_dimensions(),
+                        &mut entries,
+                    );
+                }
+                pack_entries(path, overlay, &mut entries, &mut pack_refusals);
+            }
+            if *key == BIOME_REGISTRY {
+                // A content mod's own biomes: no client has their files, so their data is sent.
+                for (id, v) in crate::biome::mod_biome_files(resources) {
+                    let (ns, p) = id.split_once(':').unwrap_or(("minecraft", &id));
+                    entries.push(((ns.to_owned(), p.to_owned()), v, true));
+                }
+            }
+            condition_filter::filter(
+                &mut entries,
+                damage_entries.is_some(),
+                overlay.conditions,
+                path,
+            );
+            if *key == "minecraft:enchantment" {
+                bound_tags =
+                    holder_sets::expand_enchantments(&mut entries, resources, overlay, defaults)?;
+            }
+            // A biome the mods' modifiers changed is not the client's own file any more:
+            // its data is sent, as a pack's biome is.
+            let modified = match *key == BIOME_REGISTRY {
+                true => crate::mod_content::biomes::modified(resources),
+                false => Default::default(),
+            };
+            for ((ns, p), _, from_pack) in entries.iter_mut() {
+                *from_pack |= modified.contains(&format!("{ns}:{p}"));
+            }
+            if *key == BIOME_REGISTRY
+                && let Some(table) = biomes.filter(|b| b.has_packs())
+            {
+                // A pack's biome goes with its data: no client knows it.
+                let found: HashMap<_, _> = entries
+                    .drain(..)
+                    .map(|((ns, p), v, _)| (format!("{ns}:{p}"), v))
+                    .collect();
+                for name in table.registry_order() {
+                    let (ns, p) = name.split_once(':').unwrap_or(("minecraft", name));
+                    let pack = table.pack_file(name);
+                    let json = pack.or_else(|| found.get(name)).cloned();
+                    let json = json.unwrap_or_else(|| Value::Object(Default::default()));
+                    let packed = pack.is_some() || modified.contains(name);
+                    entries.push(((ns.to_owned(), p.to_owned()), json, packed));
+                }
+            }
+            let biomes = *key == BIOME_REGISTRY;
+            let mut entries = damage_entries.unwrap_or_else(|| {
+                entries
+                    .into_iter()
+                    .map(|(key, value, packed)| {
+                        let value = if biomes { network_biome(&value) } else { value };
+                        (key, json_to_nbt(&value), packed)
+                    })
+                    .collect()
+            });
+            file_order(&mut entries);
+            let mut e = Entries {
+                names: Vec::new(),
+                data: Vec::new(),
+                from_pack: Vec::new(),
+            };
+            for ((ns, p), v, from_pack) in entries {
+                e.names.push(format!("{ns}:{p}"));
+                e.data.push(v);
+                e.from_pack.push(from_pack);
+            }
+            dynamic.registries.insert(
+                (*key).to_owned(),
+                e.names.iter().map(|n| (n.clone(), None)).collect(),
+            );
+            registries.push(((*key).to_owned(), e));
+        }
+        if !pack_refusals.is_empty() {
+            return Err(format!(
+                "invalid data pack registry definitions:\n{}",
+                pack_refusals.join("\n")
+            ));
+        }
+        // The world's packs' dialogs joined the registry above
+        // (`pack_entries`); their tags join the root's here, the dialogs'
+        // (the Quick Actions key and `show_dialog`) and every other
+        // registry's a pack has tag files for (a block made climbable).
+        drop(registries_step);
+        let tags_step = startup::step("sync.tags");
+        let mut tags = Self::load_tags(&root, &builtin, &dynamic, overlay.conditions);
+        Self::merge_pack_tags(&mut tags, &root, overlay, &builtin, &dynamic);
+        Self::merge_damage_tags(&mut tags, resources, overlay, &builtin, &dynamic)?;
+        Self::merge_bound_tags(&mut tags, &builtin, &dynamic, &bound_tags);
+        drop(tags_step);
+        let content_identity = if resources.join(crate::content_identity::MARKER).exists()
+            || crate::content_identity::requires_horizon()
+        {
+            Some(
+                startup::time("sync.content_identity", || {
+                    crate::content_identity::identity(resources, defaults)
+                })
+                .map_err(|error| error.to_string())?,
+            )
+        } else {
+            None
+        };
+        let damage = horizon_client_core::registries::RegistryIds {
+            ids: dynamic
+                .registries
+                .get("minecraft:damage_type")
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.clone())
+                .collect(),
+            tags: tags
+                .registries
+                .iter()
+                .find(|registry| registry.registry == "minecraft:damage_type")
+                .into_iter()
+                .flat_map(|registry| &registry.tags)
+                .map(|tag| tag.name.clone())
+                .collect(),
+        };
+        let mut sync = Self {
+            effect_particle_ids: Default::default(),
+            content_identity,
+            builtin,
+            dynamic,
+            registries,
+            tags,
+            bound_tags,
+            features: vec!["minecraft:vanilla".to_owned()],
+            commands: startup::time("sync.commands", || {
+                super::commands::CommandTree::load(resources)
+            }),
+            recipes: Vec::new(),
+            stonecutting: Default::default(),
+            advancements: match kept.filter(|_| same_files) {
+                Some(kept) => kept.advancements.clone(),
+                None => {
+                    let (recipes, groups) = startup::time("sync.network_recipes", || {
+                        super::recipe_snapshot::network_recipes(
+                            resources, overlay, defaults, sources, damage,
+                        )
+                    })
+                    .map_err(|error| error.to_string())?;
+                    startup::time("sync.advancements", || {
+                        super::advancements::ServerAdvancements::load(
+                            resources, overlay, recipes, groups,
+                        )
+                    })
+                }
+            },
+        };
+        sync.recipes = startup::time("sync.update_recipes", || {
+            super::recipes::update_recipes(
+                &sync.advancements.recipes,
+                &sync,
+                &sources.property_additions,
+            )
+        });
+        sync.stonecutting =
+            super::recipes::remote_stonecutting(&sync.advancements.recipes, &sync).into();
+        Ok(sync)
+    }
+
+    /// MinecraftServer.reloadResources: `/reload` keeps the synchronized
+    /// registries the server started with (`kept`'s, its
+    /// LayeredRegistryAccess) and reads the tags against them
+    /// (TagLoader.loadTagsForExistingRegistries), the world's packs' as well
+    /// (`overlay`); the rest stays reloaded.
+    pub fn keep_registries(
+        &mut self,
+        resources: &Path,
+        kept: &SyncData,
+        overlay: &horizon_world::loot::PackOverlay,
+    ) {
+        self.dynamic = kept.dynamic.clone();
+        self.registries = kept.registries.clone();
+        self.bound_tags = kept.bound_tags.clone();
+        let root = resources.join("data/minecraft");
+        self.tags = Self::load_tags(&root, &self.builtin, &self.dynamic, overlay.conditions);
+        Self::merge_pack_tags(&mut self.tags, &root, overlay, &self.builtin, &self.dynamic);
+        Self::merge_bound_tags(
+            &mut self.tags,
+            &self.builtin,
+            &self.dynamic,
+            &self.bound_tags,
+        );
+    }
+
+    /// Whether a synchronized registry holds an entry from a world's pack.
+    pub fn has_pack_entries(&self) -> bool {
+        self.registries
+            .iter()
+            .any(|(_, e)| e.from_pack.contains(&true))
+    }
+
+    /// `LivingEntity.updateSynchronizedMobEffectParticles`: DATA_EFFECT_PARTICLES
+    /// (10) and DATA_EFFECT_AMBIENCE_ID (11) for the visible `effects`, as
+    /// (effect, ambient). The entries are left out when there is nothing to
+    /// show, which is their default.
+    pub fn effect_meta<'a>(
+        &self,
+        effects: impl IntoIterator<Item = (&'a str, bool)>,
+    ) -> Vec<(u8, i32, entity_data::Value)> {
+        let mut ids = self
+            .effect_particle_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut particles = Vec::new();
+        let mut all_ambient = true;
+        for (effect, ambient) in effects {
+            let effect = effect.trim_start_matches("minecraft:");
+            let particle = super::effect_meta::particle_of(effect, ambient, |name| {
+                ids.get_or_insert_with(name, || self.id("minecraft:particle_type", name))
+            });
+            let Some(particle) = particle else {
+                continue;
+            };
+            particles.push(particle);
+            all_ambient &= ambient;
+        }
+        if particles.is_empty() {
+            return Vec::new();
+        }
+        let mut meta = vec![(
+            10,
+            entity_data::serializer::PARTICLES,
+            entity_data::Value::Particles(particles),
+        )];
+        if all_ambient {
+            meta.push((
+                11,
+                entity_data::serializer::BOOLEAN,
+                entity_data::Value::Bool(true),
+            ));
+        }
+        meta
+    }
+
+    /// The id of a name in a built-in or synchronized registry.
+    pub fn id(&self, registry: &str, name: &str) -> Option<i32> {
+        if registry == "minecraft:data_component_type"
+            && self.dynamic.custom_components
+            && let Some(id) = horizon_protocol::item::custom::id(name)
+        {
+            return Some(id);
+        }
+        if let Some(ids) = self.builtin.get(registry) {
+            return ids.id(name);
+        }
+        self.dynamic
+            .registries
+            .get(registry)?
+            .iter()
+            .position(|(n, _)| n == name)
+            .map(|i| i as i32)
+    }
+
+    /// ClientboundRegistryDataPacket per registry. With `known_pack` the
+    /// client rebuilds the entries from its own data, so none is sent, the
+    /// dialogs among them (`RegistrySynchronization.packRegistry`): only an
+    /// entry a world's pack added or replaced (`from_pack`) carries its data.
+    /// The registries for a client, with the data of a dimension type the
+    /// world's data packs changed (`levels`) even when it knows the vanilla
+    /// pack.
+    pub fn registry_packets(&self, known_pack: bool, levels: &LevelShapes) -> Vec<RegistryData> {
+        self.registries
+            .iter()
+            .map(|(key, e)| RegistryData {
+                registry: key.clone(),
+                entries: e
+                    .names
+                    .iter()
+                    .zip(&e.data)
+                    .zip(&e.from_pack)
+                    .map(|((name, data), &from_pack)| {
+                        let changed = (key == "minecraft:dimension_type")
+                            .then(|| changed_dimension_type(name, data, levels))
+                            .flatten();
+                        RegistryEntry {
+                            id: name.clone(),
+                            data: match changed {
+                                Some(changed) => Some(changed),
+                                None if known_pack && !from_pack => None,
+                                None => Some(data.clone()),
+                            },
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+    fn merge_damage_tags(
+        tags: &mut UpdateTags,
+        resources: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        builtin: &Builtin,
+        dynamic: &Dynamic,
+    ) -> Result<(), String> {
+        let Some(names) = Self::registry_names(builtin, dynamic, "minecraft:damage_type") else {
+            return Ok(());
+        };
+        let resolved = horizon_world::damage_source::resource_tags(resources, overlay, |id, _| {
+            names.get(id).copied()
+        })
+        .map_err(|e| e.to_string())?;
+        tags.registries
+            .retain(|r| r.registry != "minecraft:damage_type");
+        tags.registries.push(RegistryTags {
+            registry: "minecraft:damage_type".into(),
+            tags: resolved
+                .into_iter()
+                .map(|(name, ids)| TagEntry { name, ids })
+                .collect(),
+        });
+        Ok(())
+    }
+
+    /// The tags made for synced enchantments' resolved sets join their registries' tags,
+    /// each member by its network id (`TagNetworkSerialization.serializeTagsToNetwork`).
+    fn merge_bound_tags(
+        tags: &mut UpdateTags,
+        builtin: &Builtin,
+        dynamic: &Dynamic,
+        bound: &[holder_sets::BoundTag],
+    ) {
+        for (registry, name, members) in bound {
+            let Some(names) = Self::registry_names(builtin, dynamic, registry) else {
+                continue;
+            };
+            let entry = TagEntry {
+                name: name.clone(),
+                ids: members
+                    .iter()
+                    .filter_map(|member| names.get(member.as_str()).copied())
+                    .collect(),
+            };
+            match tags.registries.iter_mut().find(|r| &r.registry == registry) {
+                Some(r) => {
+                    r.tags.retain(|tag| tag.name != entry.name);
+                    r.tags.push(entry);
+                }
+                None => tags.registries.push(RegistryTags {
+                    registry: registry.clone(),
+                    tags: vec![entry],
+                }),
+            }
+        }
+    }
+
+    /// The tags the server sends (`TagNetworkSerialization.serializeTagsToNetwork`
+    /// reads the registries' tags as `TagLoader` loaded them from the whole
+    /// pack stack): every synchronized registry the world's packs have tag
+    /// files for is merged again over the resource root's, and
+    /// `minecraft:dialog` always (its tags name the packs' dialogs too).
+    /// Without packs, the root's tags stand.
+    fn merge_pack_tags(
+        tags: &mut UpdateTags,
+        root: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        builtin: &Builtin,
+        dynamic: &Dynamic,
+    ) {
+        let mut keys: Vec<&String> = builtin
+            .registries
+            .keys()
+            .chain(dynamic.registries.keys())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            // Registries.tagsDirPath: `tags/<path>`, a mod's registry under
+            // `tags/<namespace>/<path>`.
+            let kind = match key.split_once(':') {
+                Some(("minecraft", path)) => path.to_owned(),
+                Some((ns, path)) => format!("{ns}/{path}"),
+                None => key.clone(),
+            };
+            if key != "minecraft:dialog"
+                && overlay.hidden.is_empty()
+                && overlay.tag_kind(&kind).next().is_none()
+            {
+                continue;
+            }
+            Self::merge_registry_tags(tags, root, overlay, builtin, dynamic, key, &kind);
+        }
+    }
+    /// One registry's tags of the pack stack: the resource root's files, then
+    /// each world pack's in order (`TagLoader`: a file adds its values, or
+    /// replaces the earlier ones with `"replace": true`), nested tags expanded
+    /// to the registry's ids. `TagLoader.build` publishes only the tags that
+    /// built, and `TagNetworkSerialization` sends only those, so a tag
+    /// missing a required entry, an id the registry doesn't have or a `#tag`
+    /// that didn't load is absent here, never sent empty; its siblings still
+    /// sync. A tag that built empty is sent, with no ids.
+    fn merge_registry_tags(
+        tags: &mut UpdateTags,
+        root: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        builtin: &Builtin,
+        dynamic: &Dynamic,
+        key: &str,
+        kind: &str,
+    ) {
+        let Some(names) = Self::registry_names(builtin, dynamic, key) else {
+            return;
+        };
+        let mut layers: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut own = BTreeMap::new();
+        walk(&root.join("tags").join(kind), &mut own, false);
+        // A pack's filter hides the game's own tag files.
+        let folder = format!("tags/{kind}");
+        for (name, value) in own {
+            let id = qualified(&name);
+            if !overlay.hides_id(&folder, &id) {
+                layers.entry(id).or_default().push(value);
+            }
+        }
+        for (id, packs) in overlay.tag_kind(kind) {
+            for bytes in packs {
+                if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+                    layers.entry(id.clone()).or_default().push(value);
+                }
+            }
+        }
+        let entries = Self::synced_tag_entries(layers, &names);
+        tags.registries.retain(|r| r.registry != key);
+        if !entries.is_empty() {
+            tags.registries.push(RegistryTags {
+                registry: key.into(),
+                tags: entries,
+            });
+        }
+    }
+
+    /// `TagLoader.build` over one registry's layered tag files, as network
+    /// ids: the shared binder (`TagDefinitions::build`, Java map order and
+    /// `DependencySorter` cycle pruning, as the damage tags bind), which
+    /// publishes only the tags whose required entries all resolved. The
+    /// binder's depth/size caps exceed vanilla `TagLoader`, which has none,
+    /// so a refusal falls back to the iterative `TagLayers::resolve_all`
+    /// (which also omits failed tags) instead of dropping the registry.
+    fn synced_tag_entries(
+        layers: BTreeMap<String, Vec<Value>>,
+        names: &HashMap<&str, i32>,
+    ) -> Vec<TagEntry> {
+        use horizon_world::tag_layers::TagLayers;
+        use horizon_world::worldgen::tags::TagDefinitions;
+        // ResourceManager lists stacks in Identifier file order (path first,
+        // namespace second); insertion order matters when cycles are pruned.
+        let mut stack: Vec<(String, Vec<Value>)> = layers.into_iter().collect();
+        stack.sort_by_cached_key(|(id, _)| {
+            let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
+            (format!("{path}.json"), ns.to_owned())
+        });
+        let mut definitions = TagDefinitions::default();
+        for (id, versions) in &stack {
+            for value in versions {
+                if let Err(e) = definitions.apply_json(id, "pack", &value.to_string()) {
+                    log::warn!("Horizon: tag {id} is not read: {e}");
+                }
+            }
+        }
+        match definitions.build(|id, _| names.get(id).copied()) {
+            Ok(built) => {
+                for (id, missing) in &built.missing {
+                    let missing: Vec<String> =
+                        missing.iter().map(|entry| entry.entry.display()).collect();
+                    log::error!(
+                        "Couldn't load tag {id} as it is missing following references: {}",
+                        missing.join(", ")
+                    );
+                }
+                built
+                    .tags
+                    .into_iter()
+                    .map(|(name, ids)| TagEntry { name, ids })
+                    .collect()
+            }
+            Err(e) => {
+                log::warn!("Horizon: tag binder refused synced tags ({e}); resolving iteratively");
+                let mut raw: HashMap<String, TagLayers> = HashMap::new();
+                for (id, versions) in &stack {
+                    let layers = raw.entry(id.clone()).or_default();
+                    for value in versions {
+                        layers.push(value);
+                    }
+                }
+                TagLayers::resolve_all(raw, |id| names.contains_key(id))
+                    .into_iter()
+                    .map(|(name, members)| TagEntry {
+                        name,
+                        ids: members
+                            .iter()
+                            .filter_map(|member| names.get(member.as_str()).copied())
+                            .collect(),
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn registry_names<'a>(
+        builtin: &'a Builtin,
+        dynamic: &'a Dynamic,
+        key: &str,
+    ) -> Option<HashMap<&'a str, i32>> {
+        if let Some(ids) = builtin.get(key) {
+            return Some(
+                ids.names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| (n.as_str(), i as i32))
+                    .collect(),
+            );
+        }
+        dynamic.registries.get(key).map(|v| {
+            v.iter()
+                .enumerate()
+                .map(|(i, (n, _))| (n.as_str(), i as i32))
+                .collect()
+        })
+    }
+
+    /// TagNetworkSerialization.serializeTagsToNetwork from the tag files.
+    fn load_tags(
+        root: &Path,
+        builtin: &Builtin,
+        dynamic: &Dynamic,
+        _conditions: &horizon_world::conditions::LoadConditions,
+    ) -> UpdateTags {
+        let tag_root = root.join("tags");
+        let mut registries = Vec::new();
+        let mut keys: Vec<String> = builtin
+            .registries
+            .keys()
+            .chain(dynamic.registries.keys())
+            .cloned()
+            .collect();
+        keys.sort();
+        for key in keys {
+            let dir = tag_root.join(key.trim_start_matches("minecraft:"));
+            if !dir.is_dir() {
+                continue;
+            }
+            let mut files = BTreeMap::new();
+            walk(&dir, &mut files, false);
+            if files.is_empty() {
+                continue;
+            }
+            let Some(names) = Self::registry_names(builtin, dynamic, &key) else {
+                continue;
+            };
+            let layers: BTreeMap<String, Vec<Value>> = files
+                .into_iter()
+                .map(|(name, value)| (format!("minecraft:{name}"), vec![value]))
+                .collect();
+            let tags = Self::synced_tag_entries(layers, &names);
+            if !tags.is_empty() {
+                registries.push(RegistryTags {
+                    registry: key,
+                    tags,
+                });
+            }
+        }
+        UpdateTags { registries }
+    }
+}
+
+/// The vanilla dimension type `name` (its NBT `data`) with the shape the
+/// world gives the level of that name, if its data packs changed it.
+fn changed_dimension_type(name: &str, data: &Tag, levels: &LevelShapes) -> Option<Tag> {
+    if !matches!(
+        name,
+        "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
+    ) {
+        return None;
+    }
+    let shape = levels.get(name);
+    if shape == LevelShapes::VANILLA.get(name) {
+        return None;
+    }
+    let mut data = data.clone();
+    let Tag::Compound(fields) = &mut data else {
+        return None;
+    };
+    fields.insert("min_y".into(), Tag::Int(shape.min_y));
+    fields.insert("height".into(), Tag::Int(shape.height));
+    fields.insert("logical_height".into(), Tag::Int(shape.logical_height));
+    fields.insert("has_skylight".into(), Tag::Byte(i8::from(shape.sky_light)));
+    fields.insert("has_ceiling".into(), Tag::Byte(i8::from(shape.has_ceiling)));
+    Some(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn false_conditions_do_not_suppress_lan_tag_operations() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("tags/dialog")).unwrap();
+        std::fs::write(
+            root.path().join("tags/dialog/conditional.json"),
+            r#"{"neoforge:conditions":[{"type":"neoforge:false"}],"values":["minecraft:a"]}"#,
+        )
+        .unwrap();
+        let files = vec![("tags/minecraft:dialog/conditional".into(), vec![br#"{"neoforge:conditions":[{"type":"neoforge:false"}],"values":["minecraft:b"],"remove":["minecraft:a"]}"#.to_vec()])];
+        let dynamic = Dynamic {
+            registries: HashMap::from([(
+                "minecraft:dialog".into(),
+                vec![("minecraft:a".into(), None), ("minecraft:b".into(), None)],
+            )]),
+            ..Default::default()
+        };
+        let mut tags = UpdateTags {
+            registries: Vec::new(),
+        };
+        SyncData::merge_registry_tags(
+            &mut tags,
+            root.path(),
+            &horizon_world::loot::PackOverlay::NONE,
+            &Builtin::default(),
+            &dynamic,
+            "minecraft:dialog",
+            "dialog",
+        );
+        assert_eq!(tags.registries[0].tags[0].ids, [0]);
+        tags.registries.clear();
+        SyncData::merge_registry_tags(
+            &mut tags,
+            root.path(),
+            &horizon_world::loot::PackOverlay::new(&files),
+            &Builtin::default(),
+            &dynamic,
+            "minecraft:dialog",
+            "dialog",
+        );
+        assert_eq!(tags.registries[0].tags[0].ids, [1]);
+    }
+
+    /// #20838 `TagLoader.build`: a pack's block tag naming a block the
+    /// registry doesn't have fails to load and is absent from the synced
+    /// tags, the root's stone included; a sibling tag still syncs, and an
+    /// optional missing block adds nothing.
+    #[test]
+    fn pack_tag_missing_a_required_block_is_not_sent() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("tags/block/mineable")).unwrap();
+        std::fs::write(
+            root.path().join("tags/block/mineable/pickaxe.json"),
+            r#"{"values":["minecraft:stone"]}"#,
+        )
+        .unwrap();
+        let files = vec![
+            (
+                "tags/minecraft:block/mineable/pickaxe".to_owned(),
+                vec![br#"{"values":["minecraft:not_a_block"]}"#.to_vec()],
+            ),
+            (
+                "tags/minecraft:block/climbable".to_owned(),
+                vec![br#"{"values":["minecraft:dirt",{"id":"minecraft:not_a_block","required":false}]}"#.to_vec()],
+            ),
+        ];
+        let builtin = Builtin {
+            registries: HashMap::from([(
+                "minecraft:block".to_owned(),
+                horizon_protocol::registry::Ids::from_names(vec![
+                    "minecraft:stone".into(),
+                    "minecraft:dirt".into(),
+                ]),
+            )]),
+        };
+        let mut tags = UpdateTags {
+            registries: Vec::new(),
+        };
+        SyncData::merge_registry_tags(
+            &mut tags,
+            root.path(),
+            &horizon_world::loot::PackOverlay::new(&files),
+            &builtin,
+            &Dynamic::default(),
+            "minecraft:block",
+            "block",
+        );
+        let sent = |tag: &str| {
+            tags.registries[0]
+                .tags
+                .iter()
+                .find(|t| t.name == tag)
+                .map(|t| t.ids.clone())
+        };
+        assert_eq!(sent("minecraft:mineable/pickaxe"), None);
+        assert_eq!(sent("minecraft:climbable"), Some(vec![1]));
+    }
+
+    #[test]
+    fn included_child_can_be_removed_again() {
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![
+            (
+                "tags/test:dialog/parent".to_owned(),
+                vec![
+                    br##"{"values":["#test:child",{"id":"#test:child","remove":true}]}"##.to_vec(),
+                ],
+            ),
+            (
+                "tags/test:dialog/child".to_owned(),
+                vec![br#"{"values":["test:one"]}"#.to_vec()],
+            ),
+        ];
+        let dynamic = Dynamic {
+            registries: HashMap::from([(
+                "minecraft:dialog".into(),
+                vec![("test:zero".into(), None), ("test:one".into(), None)],
+            )]),
+            ..Default::default()
+        };
+        let mut tags = UpdateTags {
+            registries: Vec::new(),
+        };
+        SyncData::merge_registry_tags(
+            &mut tags,
+            root.path(),
+            &horizon_world::loot::PackOverlay::new(&files),
+            &Builtin::default(),
+            &dynamic,
+            "minecraft:dialog",
+            "dialog",
+        );
+        let sent = |tag: &str| {
+            tags.registries[0]
+                .tags
+                .iter()
+                .find(|t| t.name == tag)
+                .map(|t| t.ids.clone())
+        };
+        // The parent built empty (its child added, then removed), so it is
+        // still sent; only a tag that failed to build is absent.
+        assert_eq!(sent("test:parent"), Some(vec![]));
+        assert_eq!(sent("test:child"), Some(vec![1]));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn datapack_damage_registry_reload_keeps_wire_ids_and_reloads_tags_before_future_join() {
+        use horizon_world::loot::PackOverlay;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        let files = vec![
+            ("damage_type/demo:heat".into(), vec![br#"{"message_id":"heat","scaling":"never","exhaustion":0.1,"effects":"burning"}"#.to_vec()]),
+            ("damage_type/demo:infinite".into(), vec![br#"{"message_id":"infinite","scaling":"never","exhaustion":1e400}"#.to_vec()]),
+            ("tags/minecraft:damage_type/is_fire".into(), vec![br#"{"values":["demo:heat"]}"#.to_vec()]),
+        ];
+        let open = SyncData::load(
+            &root,
+            &PackOverlay::new(&files),
+            &horizon_world::item_defaults::read(&root).unwrap(),
+            &crate::crafting::ResolvedSources::default(),
+        )
+        .unwrap();
+        let heat = open.id("minecraft:damage_type", "demo:heat").unwrap();
+        let packet = open.registry_packets(true, &LevelShapes::VANILLA);
+        let packet = packet
+            .iter()
+            .find(|p| p.registry == "minecraft:damage_type")
+            .unwrap();
+        assert!(
+            packet.entries[heat as usize].data.is_some(),
+            "custom definitions are sent even with known vanilla packs"
+        );
+        let infinite = open.id("minecraft:damage_type", "demo:infinite").unwrap();
+        let data = packet.entries[infinite as usize].data.as_ref().unwrap();
+        assert_eq!(
+            data.get("exhaustion"),
+            Some(&Tag::Float(f32::INFINITY.to_bits()))
+        );
+        assert!(data.get("effects").is_none() && data.get("death_message_type").is_none());
+        let changed = vec![
+            (
+                "damage_type/demo:heat".into(),
+                vec![br#"{"invalid":true}"#.to_vec()],
+            ),
+            (
+                "damage_type/demo:unregistered".into(),
+                vec![br#"{"invalid":true}"#.to_vec()],
+            ),
+            (
+                "tags/demo:damage_type/current".into(),
+                vec![
+                    br#"{"values":["demo:heat",{"id":"demo:unregistered","required":false}]}"#
+                        .to_vec(),
+                ],
+            ),
+        ];
+        let reloaded = SyncData::reload(
+            &root,
+            &PackOverlay::new(&changed),
+            &open,
+            &horizon_world::item_defaults::read(&root).unwrap(),
+            &crate::crafting::ResolvedSources::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded.id("minecraft:damage_type", "demo:heat"),
+            Some(heat)
+        );
+        assert!(
+            reloaded
+                .id("minecraft:damage_type", "demo:unregistered")
+                .is_none()
+        );
+        let tags = reloaded
+            .tags
+            .registries
+            .iter()
+            .find(|r| r.registry == "minecraft:damage_type")
+            .unwrap();
+        assert_eq!(
+            tags.tags
+                .iter()
+                .find(|t| t.name == "demo:current")
+                .unwrap()
+                .ids,
+            [heat]
+        );
+        assert!(
+            !tags
+                .tags
+                .iter()
+                .find(|t| t.name == "minecraft:is_fire")
+                .unwrap()
+                .ids
+                .contains(&heat)
+        );
+        // Another world performs registry loading again and refuses malformed definitions.
+        assert!(
+            SyncData::load(
+                &root,
+                &PackOverlay::new(&changed),
+                &horizon_world::item_defaults::read(&root).unwrap(),
+                &crate::crafting::ResolvedSources::default()
+            )
+            .is_err()
+        );
+        let fresh = SyncData::load(
+            &root,
+            &PackOverlay::NONE,
+            &horizon_world::item_defaults::read(&root).unwrap(),
+            &crate::crafting::ResolvedSources::default(),
+        )
+        .unwrap();
+        assert!(fresh.id("minecraft:damage_type", "demo:heat").is_none());
+    }
+
+    /// A content mod's enchantments (`data/<ns>/enchantment/`, in the resource
+    /// root beside vanilla's) join the synchronized registry with their data,
+    /// which no client knows; a world's pack still replaces one.
+    #[test]
+    fn mod_and_pack_enchantments_join_the_synchronized_registry() {
+        use horizon_world::loot::PackOverlay;
+        let root = std::env::temp_dir().join(format!(
+            "horizon-lan-mod-enchantments-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for (path, body) in [
+            (
+                "data/harvestmod/enchantment/scythe.json",
+                r#"{"max_level":3}"#,
+            ),
+            (
+                "data/harvestmod/enchantment/tools/sweep.json",
+                r#"{"max_level":1}"#,
+            ),
+            ("data/harvestmod/recipe/x.json", r#"{}"#),
+            ("data/harvestmod/enchantment/tools/broken.json", "{"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let mut found = vec![(
+            ("minecraft".to_owned(), "mending".to_owned()),
+            serde_json::json!({ "max_level": 1 }),
+            false,
+        )];
+        mod_entries(&root, "enchantment", &mut found);
+        let files = vec![(
+            "enchantment/harvestmod:scythe".to_owned(),
+            vec![br#"{"max_level":5}"#.to_vec()],
+        )];
+        let mut refusals = Vec::new();
+        pack_entries(
+            "enchantment",
+            &PackOverlay::new(&files),
+            &mut found,
+            &mut refusals,
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
+        file_order(&mut found);
+        let names: Vec<String> = found
+            .iter()
+            .map(|((ns, p), _, _)| format!("{ns}:{p}"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "minecraft:mending",
+                "harvestmod:scythe",
+                "harvestmod:tools/sweep"
+            ]
+        );
+        assert!(!found[0].2, "vanilla's entry stays the known pack's");
+        assert!(found[1].2 && found[2].2, "a mod's entries carry their data");
+        assert_eq!(found[1].1["max_level"], 5, "a pack overrides a mod's entry");
+        let mut sync = SyncData::empty();
+        sync.registries.push((
+            "minecraft:enchantment".into(),
+            Entries {
+                names: names.clone(),
+                data: found
+                    .iter()
+                    .map(|(_, value, _)| json_to_nbt(value))
+                    .collect(),
+                from_pack: found.iter().map(|(_, _, packed)| *packed).collect(),
+            },
+        ));
+        let packets = sync.registry_packets(true, &LevelShapes::VANILLA);
+        assert_eq!(
+            packets[0]
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "minecraft:mending",
+                "harvestmod:scythe",
+                "harvestmod:tools/sweep"
+            ]
+        );
+        assert!(packets[0].entries[0].data.is_none());
+        assert_eq!(
+            packets[0].entries[1].data,
+            Some(json_to_nbt(&serde_json::json!({"max_level": 5})))
+        );
+        assert!(packets[0].entries[2].data.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn world_packs_supply_dialog_entries_and_tags() {
+        use horizon_world::loot::PackOverlay;
+        let vanilla = |p: &str| {
+            (
+                ("minecraft".to_owned(), p.to_owned()),
+                serde_json::json!({ "type": "minecraft:dialog_list" }),
+                false,
+            )
+        };
+        let mut found = vec![vanilla("quick_actions"), vanilla("server_links")];
+        let files = vec![
+            (
+                "dialog/test:menu".to_owned(),
+                vec![br#"{"type":"minecraft:multi_action","title":"Menu"}"#.to_vec()],
+            ),
+            (
+                "dialog/minecraft:quick_actions".to_owned(),
+                vec![br#"{"type":"minecraft:dialog_list","title":"Quick"}"#.to_vec()],
+            ),
+            (
+                "tags/minecraft:dialog/quick_actions".to_owned(),
+                vec![br##"{"values":["test:menu","#minecraft:more"]}"##.to_vec()],
+            ),
+            (
+                "tags/minecraft:dialog/more".to_owned(),
+                vec![br#"{"values":["minecraft:server_links"]}"#.to_vec()],
+            ),
+        ];
+        let overlay = PackOverlay::new(&files);
+        let mut refusals = Vec::new();
+        pack_entries("dialog", &overlay, &mut found, &mut refusals);
+        assert!(refusals.is_empty(), "{refusals:?}");
+        file_order(&mut found);
+        let names: Vec<String> = found
+            .iter()
+            .map(|((ns, p), _, _)| format!("{ns}:{p}"))
+            .collect();
+        // Identifier order: by path, then namespace.
+        assert_eq!(
+            names,
+            [
+                "test:menu",
+                "minecraft:quick_actions",
+                "minecraft:server_links"
+            ]
+        );
+        assert_eq!(found[1].1["title"], "Quick", "a pack overrides an entry");
+        let dynamic = Dynamic {
+            registries: HashMap::from([(
+                "minecraft:dialog".to_owned(),
+                names.iter().map(|n| (n.clone(), None)).collect(),
+            )]),
+            ..Default::default()
+        };
+        let mut tags = UpdateTags {
+            registries: Vec::new(),
+        };
+        SyncData::merge_pack_tags(
+            &mut tags,
+            Path::new("a-resource-root-without-tags"),
+            &overlay,
+            &Builtin::default(),
+            &dynamic,
+        );
+        let dialog = tags
+            .registries
+            .iter()
+            .find(|r| r.registry == "minecraft:dialog")
+            .expect("the dialog tags are sent");
+        let quick = dialog
+            .tags
+            .iter()
+            .find(|t| t.name == "minecraft:quick_actions")
+            .unwrap();
+        assert_eq!(
+            quick.ids,
+            [0, 2],
+            "the pack's dialog, then the nested tag's"
+        );
+    }
+
+    /// #7843: the server sends its tags as `TagLoader` merged them from the
+    /// whole pack stack. A world pack that adds dirt to `climbable` and
+    /// replaces `mineable/pickaxe` reaches the block tags sent, over the
+    /// resource root's; a nested tag expands; a registry no pack has tag files
+    /// for keeps what `load_tags` read.
+    #[test]
+    fn world_packs_tags_reach_every_synchronized_registry() {
+        let root = std::env::temp_dir().join(format!("horizon-pack-tags-{}", std::process::id()));
+        let block_tags = root.join("tags/block");
+        std::fs::create_dir_all(block_tags.join("mineable")).unwrap();
+        std::fs::write(
+            block_tags.join("climbable.json"),
+            r#"{"values":["minecraft:ladder"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            block_tags.join("mineable/pickaxe.json"),
+            r#"{"values":["minecraft:stone"]}"#,
+        )
+        .unwrap();
+        let names = |list: &[&str]| {
+            horizon_protocol::registry::Ids::from_names(
+                list.iter().map(|s| (*s).to_owned()).collect(),
+            )
+        };
+        let builtin = Builtin {
+            registries: HashMap::from([
+                (
+                    "minecraft:block".to_owned(),
+                    names(&["minecraft:stone", "minecraft:dirt", "minecraft:ladder"]),
+                ),
+                ("minecraft:item".to_owned(), names(&["minecraft:stick"])),
+            ]),
+        };
+        let dynamic = Dynamic::default();
+        let mut tags = SyncData::load_tags(
+            &root,
+            &builtin,
+            &dynamic,
+            &horizon_world::conditions::LoadConditions::vanilla(),
+        );
+        let item_tags = RegistryTags {
+            registry: "minecraft:item".into(),
+            tags: vec![TagEntry {
+                name: "minecraft:sticks".into(),
+                ids: vec![0],
+            }],
+        };
+        tags.registries.push(item_tags.clone());
+        let files = vec![
+            (
+                "tags/minecraft:block/climbable".to_owned(),
+                vec![br##"{"values":["minecraft:dirt","#test:more"]}"##.to_vec()],
+            ),
+            (
+                "tags/test:block/more".to_owned(),
+                vec![br#"{"values":["minecraft:stone"]}"#.to_vec()],
+            ),
+            (
+                "tags/minecraft:block/mineable/pickaxe".to_owned(),
+                vec![
+                    br#"{"replace":true,"values":["minecraft:dirt"]}"#.to_vec(),
+                    br#"{"neoforge:conditions":[{"type":"unsupported"}],"replace":true,"values":["minecraft:stone"]}"#.to_vec(),
+                ],
+            ),
+        ];
+        let overlay = horizon_world::loot::PackOverlay::new(&files);
+        SyncData::merge_pack_tags(&mut tags, &root, &overlay, &builtin, &dynamic);
+        let _ = std::fs::remove_dir_all(&root);
+        let sent = |registry: &str, tag: &str| -> Vec<i32> {
+            tags.registries
+                .iter()
+                .find(|r| r.registry == registry)
+                .and_then(|r| r.tags.iter().find(|t| t.name == tag))
+                .map(|t| t.ids.clone())
+                .unwrap_or_else(|| panic!("{registry} {tag} is sent"))
+        };
+        // The root's ladder, then the pack's dirt and its nested tag's stone.
+        assert_eq!(sent("minecraft:block", "minecraft:climbable"), [2, 1, 0]);
+        // Tag conditions are ignored: the final replace restores stone after dirt.
+        assert_eq!(sent("minecraft:block", "minecraft:mineable/pickaxe"), [0]);
+        assert_eq!(sent("minecraft:block", "test:more"), [0]);
+        // No pack tags for items: the registry stays as it was read.
+        let items = tags
+            .registries
+            .iter()
+            .find(|r| r.registry == "minecraft:item")
+            .unwrap();
+        assert_eq!(items.tags.len(), 1);
+        assert_eq!(items.tags[0].ids, item_tags.tags[0].ids);
+        assert_eq!(
+            tags.registries
+                .iter()
+                .filter(|r| r.registry == "minecraft:block")
+                .count(),
+            1,
+            "one entry per registry"
+        );
+    }
+
+    /// RegistrySynchronization.packRegistry: a client that knows the core
+    /// pack gets the vanilla dialogs without data; a pack's dialog has it.
+    #[test]
+    fn known_pack_dialogs_are_sent_without_data() {
+        let mut sync = SyncData::empty();
+        sync.registries.push((
+            "minecraft:dialog".to_owned(),
+            Entries {
+                names: vec!["minecraft:quick_actions".into(), "test:menu".into()],
+                data: vec![json_to_nbt(&serde_json::json!({ "type": "minecraft:dialog_list" })); 2],
+                from_pack: vec![false, true],
+            },
+        ));
+        let data = |known_pack| -> Vec<bool> {
+            sync.registry_packets(known_pack, &LevelShapes::VANILLA)[0]
+                .entries
+                .iter()
+                .map(|e| e.data.is_some())
+                .collect()
+        };
+        assert_eq!(data(true), [false, true]);
+        assert_eq!(data(false), [true, true]);
+    }
+
+    /// RegistryDataLoader.SYNCHRONIZED_REGISTRIES holds `minecraft:enchantment`:
+    /// a world pack's enchantment reaches the client with its data, and a stack
+    /// carrying it keeps it.
+    #[test]
+    fn a_world_packs_enchantment_is_synchronized_and_kept_on_a_stack() {
+        use horizon_world::loot::PackOverlay;
+        let root = std::env::temp_dir().join(format!("horizon-pack-ench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data/minecraft/enchantment")).unwrap();
+        std::fs::write(
+            root.join("registries.json"),
+            r#"{"minecraft:item":{"entries":{"minecraft:iron_sword":{"protocol_id":0}}}}"#,
+        )
+        .unwrap();
+        let json = r##"{"description":"x","supported_items":"#minecraft:enchantable/sword","weight":1,"max_level":1,"min_cost":{"base":1,"per_level_above_first":0},"max_cost":{"base":2,"per_level_above_first":0},"anvil_cost":1,"slots":["mainhand"]}"##;
+        std::fs::write(root.join("data/minecraft/enchantment/sharpness.json"), json).unwrap();
+        let files = vec![(
+            "enchantment/test:vorpal".to_owned(),
+            vec![json.as_bytes().to_vec()],
+        )];
+        // Item defaults are a separate input; this enchantment-only fixture has none.
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        let loaded = SyncData::load(
+            &root,
+            &PackOverlay::new(&files),
+            &horizon_world::item_defaults::read(&root).unwrap(),
+            &crate::crafting::ResolvedSources::default(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let sync = loaded.unwrap();
+        let vorpal = sync
+            .id("minecraft:enchantment", "test:vorpal")
+            .expect("the pack's enchantment has a network id");
+        let sharpness = sync
+            .id("minecraft:enchantment", "minecraft:sharpness")
+            .unwrap();
+        // The registry sorts by path: `sharpness`, then `vorpal`.
+        assert_eq!((sharpness, vorpal), (0, 1));
+        let packets = sync.registry_packets(true, &LevelShapes::VANILLA);
+        let sent = packets
+            .iter()
+            .find(|p| p.registry == "minecraft:enchantment")
+            .expect("the enchantment registry is sent");
+        assert!(
+            sent.entries[sharpness as usize].data.is_none(),
+            "a known-pack entry is sent by name"
+        );
+        assert!(
+            sent.entries[vorpal as usize].data.is_some(),
+            "no client knows the pack's: its data is sent"
+        );
+        let mut sword = crate::items::ItemStack::new("minecraft:iron_sword", 1);
+        sword
+            .data_mut()
+            .enchantments
+            .push(("test:vorpal".into(), 1));
+        let network =
+            crate::lan::guest::stack_to_network(|_| 0, |r, n| sync.id(r, n), &Some(sword)).unwrap();
+        assert_eq!(
+            network.component(horizon_protocol::item::component::ENCHANTMENTS),
+            Some(&horizon_protocol::item::Component::Enchantments(vec![(
+                vorpal, 1
+            )])),
+        );
+    }
+
+    #[test]
+    fn cached_dialog_nbt_keeps_the_existing_wire_payload() {
+        let data = json_to_nbt(&serde_json::json!({"type":"minecraft:dialog_list"}));
+        let mut sync = SyncData::empty();
+        sync.registries.push((
+            "minecraft:dialog".into(),
+            Entries {
+                names: vec!["minecraft:quick_actions".into()],
+                data: vec![data],
+                from_pack: vec![false],
+            },
+        ));
+        let packets = sync.registry_packets(false, &LevelShapes::VANILLA);
+        let data = packets[0].entries[0].data.as_ref().unwrap();
+        let encoded =
+            horizon_core::nbt::write_network(data, horizon_core::nbt::Limits::default()).unwrap();
+        // Compound, string key/type, 21-byte value, compound end.
+        let mut expected = vec![10, 8, 0, 4, b't', b'y', b'p', b'e', 0, 21];
+        expected.extend_from_slice(b"minecraft:dialog_list");
+        expected.push(0);
+        assert_eq!(encoded, expected);
+    }
+
+    #[test]
+    fn json_becomes_nbt() {
+        let v: Value = serde_json::from_str(r#"{"a":1,"b":[true,2.5],"c":"x"}"#).unwrap();
+        let t = json_to_nbt(&v);
+        assert!(matches!(t.get("a"), Some(Tag::Int(1))));
+        assert!(matches!(t.get("c"), Some(Tag::String(_))));
+        assert!(matches!(t.get("b"), Some(Tag::List(l)) if l.len() == 2));
+    }
+
+    #[test]
+    fn a_mods_dimension_type_is_the_overworlds_under_the_packs() {
+        use horizon_world::{loot::PackOverlay, worldgen::overrides::ModDimension};
+        let overworld = serde_json::json!({
+            "min_y":-64,"height":384,"ambient_light":0.0,
+            "attributes":{"minecraft:visual/sky_color":"#78a7ff","minecraft:gameplay/fast_lava":false}
+        });
+        let mut entries = vec![(
+            ("minecraft".to_owned(), "overworld".to_owned()),
+            overworld,
+            false,
+        )];
+        let dimension = |id: &str| ModDimension {
+            id: id.into(),
+            stem: String::new(),
+            dimension_type:
+                r#"{"min_y":-128,"height":448,"attributes":{"minecraft:gameplay/fast_lava":true}}"#
+                    .into(),
+            sea_level: None,
+        };
+        mod_dimension_types(
+            &[dimension("test:pocket"), dimension("test:packed")],
+            &mut entries,
+        );
+        let files = [(
+            "dimension_type/test:packed".to_owned(),
+            vec![br#"{"min_y":0,"height":64}"#.to_vec()],
+        )];
+        let mut refusals = Vec::new();
+        pack_entries(
+            "dimension_type",
+            &PackOverlay::new(&files),
+            &mut entries,
+            &mut refusals,
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
+
+        let entry = |path: &str| entries.iter().find(|((_, p), ..)| p == path).unwrap();
+        let (_, pocket, sent) = entry("pocket");
+        assert!(*sent, "no client knows a mod's type");
+        assert_eq!(
+            *pocket,
+            serde_json::json!({
+                "min_y":-128,"height":448,"ambient_light":0.0,
+                "attributes":{"minecraft:visual/sky_color":"#78a7ff","minecraft:gameplay/fast_lava":true}
+            })
+        );
+        assert_eq!(
+            entry("packed").1,
+            serde_json::json!({"min_y":0,"height":64})
+        );
+        assert!(!entry("overworld").2);
+    }
+
+    #[test]
+    fn a_changed_dimension_type_is_sent_with_its_shape() {
+        let vanilla: Value =
+            serde_json::from_str(r#"{"min_y":-64,"height":384,"logical_height":384,"has_skylight":true,"ultrawarm":false}"#)
+                .unwrap();
+        let vanilla = json_to_nbt(&vanilla);
+        let mut levels = LevelShapes::VANILLA;
+        assert_eq!(
+            changed_dimension_type("minecraft:overworld", &vanilla, &levels),
+            None
+        );
+        levels.overworld = crate::chunk::LevelShape::new(-64, 2096, 2096, true, true).unwrap();
+        let sent = changed_dimension_type("minecraft:overworld", &vanilla, &levels).unwrap();
+        assert_eq!(
+            (sent.get("min_y"), sent.get("height")),
+            (Some(&Tag::Int(-64)), Some(&Tag::Int(2096)))
+        );
+        assert_eq!(sent.get("has_ceiling"), Some(&Tag::Byte(1)));
+        assert_eq!(
+            sent.get("ultrawarm"),
+            Some(&Tag::Byte(0)),
+            "the rest of the type is kept"
+        );
+        assert_eq!(
+            changed_dimension_type("minecraft:the_nether", &vanilla, &levels),
+            None
+        );
+        assert_eq!(
+            changed_dimension_type("minecraft:overworld_caves", &vanilla, &levels),
+            None
+        );
+    }
+
+    #[test]
+    fn world_packs_sync_painting_variant_instrument_and_banner_pattern() {
+        use horizon_world::loot::PackOverlay;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("registries.json"), "{}").unwrap();
+        std::fs::write(root.path().join("items.json"), "{}").unwrap();
+        for (rel, body) in [
+            (
+                "data/minecraft/painting_variant/kebab.json",
+                r#"{"asset_id":"minecraft:kebab","width":1,"height":1}"#,
+            ),
+            (
+                "data/minecraft/instrument/ponder_goat_horn.json",
+                r#"{"sound_event":"minecraft:item.goat_horn.sound.0","use_duration":7.0,"range":256.0,"description":{"translate":"instrument.minecraft.ponder_goat_horn"}}"#,
+            ),
+            (
+                "data/minecraft/banner_pattern/base.json",
+                r#"{"asset_id":"minecraft:base","translation_key":"block.minecraft.banner.base"}"#,
+            ),
+        ] {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let files = vec![
+            (
+                "painting_variant/test:mural".to_owned(),
+                vec![
+                    br#"{"asset_id":"test:mural","width":2,"height":3,"title":"Mural"}"#.to_vec(),
+                ],
+            ),
+            (
+                "instrument/test:war_horn".to_owned(),
+                vec![
+                    br#"{"sound_event":{"sound_id":"test:horn.blast","range":32.0},"use_duration":5.0,"range":128.0,"description":"War Horn"}"#.to_vec(),
+                ],
+            ),
+            (
+                "banner_pattern/test:emblem".to_owned(),
+                vec![
+                    br#"{"asset_id":"test:emblem","translation_key":"block.test.banner.emblem"}"#
+                        .to_vec(),
+                ],
+            ),
+        ];
+        let sync = SyncData::load(
+            root.path(),
+            &PackOverlay::new(&files),
+            &horizon_world::item_defaults::read(root.path()).unwrap(),
+            &crate::crafting::ResolvedSources::default(),
+        )
+        .unwrap();
+        let packets = sync.registry_packets(true, &LevelShapes::VANILLA);
+        for (registry, vanilla_id, pack_id) in [
+            (
+                "minecraft:painting_variant",
+                "minecraft:kebab",
+                "test:mural",
+            ),
+            (
+                "minecraft:instrument",
+                "minecraft:ponder_goat_horn",
+                "test:war_horn",
+            ),
+            ("minecraft:banner_pattern", "minecraft:base", "test:emblem"),
+        ] {
+            let vanilla_idx = sync.id(registry, vanilla_id).unwrap() as usize;
+            let pack_idx = sync.id(registry, pack_id).unwrap() as usize;
+            let packet = packets
+                .iter()
+                .find(|p| p.registry == registry)
+                .unwrap_or_else(|| panic!("missing registry packet {registry}"));
+            assert!(
+                packet.entries[vanilla_idx].data.is_none(),
+                "{registry}: known vanilla entry stays data-less"
+            );
+            assert!(
+                packet.entries[pack_idx].data.is_some(),
+                "{registry}: world pack entry sends its data"
+            );
+        }
+    }
+
+    #[test]
+    fn broken_pack_registry_files_return_grouped_refusals() {
+        use horizon_world::loot::PackOverlay;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("registries.json"), "{}").unwrap();
+        std::fs::write(root.path().join("items.json"), "{}").unwrap();
+        let files = vec![
+            (
+                "painting_variant/test:bad_json".to_owned(),
+                vec![b"{".to_vec()],
+            ),
+            (
+                "painting_variant/test:bad_size".to_owned(),
+                vec![br#"{"asset_id":"test:bad_size","width":0,"height":1}"#.to_vec()],
+            ),
+            (
+                "instrument/test:no_desc".to_owned(),
+                vec![
+                    br#"{"sound_event":"minecraft:item.goat_horn.sound.0","use_duration":7.0,"range":256.0}"#.to_vec(),
+                ],
+            ),
+            (
+                "damage_type/test:bad_damage".to_owned(),
+                vec![b"{".to_vec()],
+            ),
+            (
+                "banner_pattern/test:no_key".to_owned(),
+                vec![br#"{"asset_id":"test:no_key"}"#.to_vec()],
+            ),
+        ];
+        let err = SyncData::load(
+            root.path(),
+            &PackOverlay::new(&files),
+            &horizon_world::item_defaults::read(root.path()).unwrap(),
+            &crate::crafting::ResolvedSources::default(),
+        )
+        .err()
+        .expect("broken pack registry definitions must be refused");
+        for expected in [
+            "painting_variant test:bad_json",
+            "painting_variant test:bad_size",
+            "damage type test:bad_damage",
+            "instrument test:no_desc",
+            "banner_pattern test:no_key",
+        ] {
+            assert!(
+                err.contains(expected),
+                "grouped refusal should mention {expected}; got:\n{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_validators_follow_vanilla_codec_bounds() {
+        // Accepted by vanilla's codecs (`PaintingVariant`, `Instrument`,
+        // `SoundEvent`, `BannerPattern` DIRECT_CODECs in 26.3).
+        for (dir, body) in [
+            (
+                "painting_variant",
+                r#"{"asset_id":"test:p","width":2.0,"height":16}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":{"sound_id":"test:horn","range":0},"use_duration":0.0,"range":1.0,"durability_damage":0,"description":"Horn"}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":{"sound_id":"test:horn","range":-2.5},"use_duration":0,"range":1,"description":["Horn"]}"#,
+            ),
+            (
+                "banner_pattern",
+                r#"{"asset_id":"test:b","translation_key":""}"#,
+            ),
+        ] {
+            let value: Value = serde_json::from_str(body).unwrap();
+            assert!(
+                validate_pack_entry(dir, &value).is_ok(),
+                "{dir} should accept vanilla-valid {body}"
+            );
+        }
+        // Refused by vanilla's codecs.
+        for (dir, body) in [
+            (
+                "painting_variant",
+                r#"{"asset_id":"test:p","width":2.5,"height":1}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":-1.0,"range":1.0,"description":"Horn"}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":1.0,"range":0.0,"description":"Horn"}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":1.0,"range":1.0,"durability_damage":-1,"description":"Horn"}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":1.0,"range":1.0,"description":[]}"#,
+            ),
+            (
+                "instrument",
+                r#"{"sound_event":"test:horn","use_duration":1.0,"range":1.0,"description":{}}"#,
+            ),
+        ] {
+            let value: Value = serde_json::from_str(body).unwrap();
+            assert!(
+                validate_pack_entry(dir, &value).is_err(),
+                "{dir} should refuse vanilla-invalid {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn condition_disabled_pack_override_removes_lower_entry_without_refusal() {
+        use horizon_world::loot::PackOverlay;
+        // A broken definition whose load conditions disable it: no refusal,
+        // and the root entry it overrides does not resurface.
+        let mut entries = vec![(
+            ("minecraft".to_owned(), "kebab".to_owned()),
+            serde_json::json!({"asset_id": "minecraft:kebab", "width": 1, "height": 1}),
+            false,
+        )];
+        let files = vec![(
+            "painting_variant/minecraft:kebab".to_owned(),
+            vec![
+                br#"{"asset_id":"minecraft:kebab","width":0,"height":1,"neoforge:conditions":[{"type":"neoforge:false"}]}"#
+                    .to_vec(),
+            ],
+        )];
+        let mut refusals = Vec::new();
+        pack_entries(
+            "painting_variant",
+            &PackOverlay::new(&files),
+            &mut entries,
+            &mut refusals,
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert!(entries.is_empty(), "{entries:?}");
+    }
+}
+
+#[cfg(test)]
+mod component_tests {
+    use super::*;
+    use horizon_core::nbt::{Limits, read_network, write_network};
+
+    /// `/give`'s reply: a count, then components. On the wire each element is wrapped
+    /// once, and read back (ListTag.addAndUnwrap) it is the number again.
+    #[test]
+    fn mixed_translation_arguments_are_wrapped_once() {
+        let json = serde_json::json!({
+            "translate": "commands.give.success.single",
+            "with": [1, {"text": "Raw Iron"}, {"text": "Tester"}],
+        });
+        let tag = component_nbt(&json);
+        let Some(Tag::List(args)) = tag.get("with") else {
+            panic!("no arguments: {tag:?}");
+        };
+        assert_eq!(args[0], Tag::Int(1));
+        // Read back as ListTag.addAndUnwrap does: a wrapper wrapped twice stays a compound.
+        let bytes = write_network(&tag, Limits::default()).unwrap();
+        assert_eq!(read_network(&bytes, Limits::default()).unwrap().0, tag);
+    }
+}
+
+#[path = "data_condition_filter.rs"]
+mod condition_filter;
+#[path = "data_holder_sets.rs"]
+mod holder_sets;

@@ -1,0 +1,320 @@
+//! Immutable block metadata and registry facts (`host.block_states()`).
+//! Queries consume owned API block states, never world numeric IDs. Both sides read the
+//! game's published tables; definitions are copied out and property values are borrowed.
+use crate::{
+    Backend, BackendRef, BlockKey, BlockMetadata, BlockSoundType, BlockState, BlockStateError,
+    BlockStateRange, BlockStateRecord, Host, PushReaction,
+};
+
+/// One property and its legal values in a state definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct StateProperty {
+    /// Property name.
+    pub name: String,
+    /// Legal serialized values.
+    pub values: Vec<String>,
+}
+
+impl StateProperty {
+    /// Construct a definition entry from a property name and legal values.
+    pub fn new(name: String, values: Vec<String>) -> Self {
+        Self { name, values }
+    }
+}
+
+/// A property constraint used when matching a state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct StateConstraint {
+    /// Property name.
+    pub name: String,
+    /// Required serialized value.
+    pub value: String,
+}
+
+impl StateConstraint {
+    /// Construct a property constraint.
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+}
+
+/// An invalid constraint, identifying its index in the supplied list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum StateMatchError {
+    /// The definition has no such property.
+    UnknownProperty(u32),
+    /// The property does not admit this value.
+    InvalidValue(u32),
+}
+
+// no wire: borrowed host or registrar backend; access stays scoped to the owning call.
+/// The block-state facts service: `host.block_states()`.
+// exhaustive: its field is private; only `host.block_states()` builds one
+pub struct BlockStates<'a> {
+    backend: Option<&'a dyn Backend>,
+}
+
+/// Reaches [`BlockStates`] from any host.
+pub trait HostBlockStates {
+    /// Facts about block states, as the game's tables hold them.
+    fn block_states(&self) -> BlockStates<'_>;
+}
+
+impl<H: Host + ?Sized> HostBlockStates for H {
+    fn block_states(&self) -> BlockStates<'_> {
+        BlockStates {
+            backend: self.backend().map(BackendRef::open),
+        }
+    }
+}
+
+impl BlockMetadata for BlockStates<'_> {
+    fn name(&self, block: BlockKey) -> Result<&str, BlockStateError> {
+        self.backend
+            .ok_or(BlockStateError::Unavailable)?
+            .block_metadata_name(block)
+    }
+    fn property(
+        &self,
+        state: BlockStateRecord,
+        name: &str,
+    ) -> Result<Option<&str>, BlockStateError> {
+        self.backend
+            .ok_or(BlockStateError::Unavailable)?
+            .block_metadata_property(state, name)
+    }
+    fn visit_properties(
+        &self,
+        state: BlockStateRecord,
+        visit: &mut dyn FnMut(&str, &str),
+    ) -> Result<(), BlockStateError> {
+        self.backend
+            .ok_or(BlockStateError::Unavailable)?
+            .block_metadata_visit_properties(state, visit)
+    }
+    fn with(
+        &self,
+        state: BlockStateRecord,
+        name: &str,
+        value: &str,
+    ) -> Result<BlockStateRecord, BlockStateError> {
+        self.backend
+            .ok_or(BlockStateError::Unavailable)?
+            .block_metadata_with(state, name, value)
+    }
+    fn of(
+        &self,
+        block: BlockKey,
+        properties: &[StateConstraint],
+    ) -> Result<BlockStateRecord, BlockStateError> {
+        self.backend
+            .ok_or(BlockStateError::Unavailable)?
+            .block_metadata_of(block, properties)
+    }
+}
+
+impl BlockStates<'_> {
+    /// `BlockState.canBeReplaced()`: whether placing a block where `state` stands replaces it
+    /// (air, grass, water, snow layers). None for an unknown state, or a host without a game.
+    pub fn replaceable(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_replaceable(state)
+    }
+    /// How hard `state` is to break (`BlockBehaviour.Properties.destroyTime`, as
+    /// `BlockState.getDestroySpeed` reads it): stone 1.5, obsidian 50, -1 for a block that
+    /// can't be broken. None as for `replaceable`.
+    pub fn destroy_speed(&self, state: BlockState) -> Option<f32> {
+        self.backend?.block_state_destroy_speed(state)
+    }
+    /// The explosion resistance `state`'s block declares (`Block.getExplosionResistance`): stone
+    /// 6, obsidian 1200, bedrock 3,600,000. What a blast meets at a position, parts and fluids
+    /// included, is [`LevelRef::explosion_resistance`](crate::LevelRef::explosion_resistance).
+    /// None as for `replaceable`.
+    pub fn explosion_resistance(&self, state: BlockState) -> Option<f32> {
+        self.backend?.block_state_explosion_resistance(state)
+    }
+    /// `state`'s sounds (`BlockState.getSoundType()`). None as for `replaceable`.
+    pub fn sound(&self, state: BlockState) -> Option<BlockSoundType> {
+        self.backend?.block_state_sound(state)
+    }
+    /// `BlockState.hasBlockEntity()`. None as for `replaceable`.
+    pub fn has_block_entity(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_has_block_entity(state)
+    }
+    /// The block entity type id a block of this state carries (`minecraft:chest`). None for an
+    /// unknown state and for a state with no block entity, as for `has_block_entity`.
+    pub fn block_entity_type(&self, state: BlockState) -> Option<String> {
+        self.backend?.block_state_block_entity_type(state)
+    }
+    /// `BlockState.getMapColor`: the state's `MapColor.id`, 0 for none (`MapColor.NONE`).
+    /// None as for `replaceable`.
+    pub fn map_color(&self, state: BlockState) -> Option<u8> {
+        self.backend?.block_state_map_color(state)
+    }
+    /// `MapColor.getColorFromPackedId`: decode a packed map pixel (upper 6 bits palette ID,
+    /// lower 2 bits shade) to shaded RGBA bytes, matching vanilla map rendering. Palette ID 0
+    /// (`MapColor.NONE`) and undefined IDs decode to `[0, 0, 0, 0]`. None for a host without
+    /// a game.
+    pub fn map_color_rgba(&self, packed: u8) -> Option<[u8; 4]> {
+        self.backend?.block_state_map_color_rgba(packed)
+    }
+    /// The block's property names and legal serialized values. None without resolved tables.
+    pub fn definition(&self, block: crate::BlockKey) -> Option<Vec<StateProperty>> {
+        self.backend?.block_state_definition(block)
+    }
+
+    /// Match a state against a block and partial property constraints. Unknown properties and
+    /// values are errors even when the state belongs to a different block. None means the
+    /// owning thread has no resolved tables or the state is unknown.
+    pub fn matches(
+        &self,
+        state: BlockState,
+        block: crate::BlockKey,
+        constraints: &[StateConstraint],
+    ) -> Option<Result<bool, StateMatchError>> {
+        self.backend?.block_state_matches(state, block, constraints)
+    }
+
+    /// The states of `block` (`minecraft:oak_stairs`), `StateDefinition.getPossibleStates`.
+    /// Local ordinals retain their meaning if world numeric IDs reorder on reload.
+    /// None before metadata is published, for an unknown block or for a host without a game.
+    pub fn states_of(&self, block: crate::BlockKey) -> Option<BlockStateRange> {
+        self.backend?.block_states_of(block)
+    }
+
+    /// `BlockState.getLightEmission()`: the light `state` gives off, 0 to 15 (glowstone 15).
+    /// A block declaring `dynamic_light` may emit another level at a position through its
+    /// parts' `light_emission`; this is the state's own. None as for `replaceable`.
+    pub fn light_emission(&self, state: BlockState) -> Option<u8> {
+        self.backend?.block_state_light_emission(state)
+    }
+    /// `Block.getFriction()`: how slippery `state`'s block is, 0.6 for most, ice 0.98.
+    /// None as for `replaceable`.
+    pub fn friction(&self, state: BlockState) -> Option<f32> {
+        self.backend?.block_state_friction(state)
+    }
+    /// `Block.getSpeedFactor()`: the horizontal movement multiplier of `state`'s block
+    /// (1.0 for most, 0.4 for soul sand and honey). Reads the block's declared movement
+    /// table without asking `block_speed_factor` parts. None as for `replaceable`.
+    pub fn speed_factor(&self, state: BlockState) -> Option<f32> {
+        self.backend?.block_state_speed_factor(state)
+    }
+    /// `Block.getJumpFactor()`: the jump impulse multiplier of `state`'s block (1.0 for
+    /// most, 0.5 for honey). Reads the block's declared movement table without asking
+    /// `block_jump_factor` parts. None as for `replaceable`.
+    pub fn jump_factor(&self, state: BlockState) -> Option<f32> {
+        self.backend?.block_state_jump_factor(state)
+    }
+    /// `BlockState.isSolidRender()`: an opaque full cube that hides the faces beside it (stone
+    /// yes, glass no). None as for `replaceable`.
+    pub fn is_solid_render(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_solid_render(state)
+    }
+    /// `BlockState.propagatesSkylightDown()`: whether skylight passes straight through `state`
+    /// without attenuating (air and glass yes, stone no). None as for `replaceable`.
+    pub fn propagates_skylight_down(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_propagates_skylight_down(state)
+    }
+    /// `BlockState.isAir()`: the engine's exported per-state air flag (air and cave air yes,
+    /// stone and short grass no), not the `#minecraft:air` tag a data pack may change. None as
+    /// for `replaceable`.
+    pub fn is_air(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_is_air(state)
+    }
+    /// `instanceof BonemealableBlock`: whether `state`'s block implements vanilla's
+    /// `BonemealableBlock` interface (wheat, oak saplings and grass blocks yes, stone no). None
+    /// as for `replaceable`.
+    pub fn is_bonemealable(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_is_bonemealable(state)
+    }
+    /// `BlockTags.FIRE`: `state`'s block is `minecraft:fire` or `minecraft:soul_fire`. None as for
+    /// `replaceable`.
+    pub fn is_fire(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_is_fire(state)
+    }
+    /// `BlockState.isRedstoneConductor` for `state` alone (without a level position): stone yes,
+    /// glass and air no. Positional overrides (such as an open shulker box) need
+    /// [`LevelRef::is_redstone_conductor`](crate::LevelRef::is_redstone_conductor). None as for
+    /// `replaceable`.
+    pub fn is_redstone_conductor(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_is_redstone_conductor(state)
+    }
+    /// `BlockState.requiresCorrectToolForDrops()`: `state` drops its loot only when mined with a
+    /// correct tool (obsidian yes, dirt no). None as for `replaceable`.
+    pub fn requires_correct_tool(&self, state: BlockState) -> Option<bool> {
+        self.backend?.block_state_requires_correct_tool(state)
+    }
+    /// `ItemStack.isCorrectToolForDrops(state)`: whether `stack` is a correct tool for `state`'s
+    /// drops (a wooden pickaxe for stone, not for obsidian); false for an empty stack or an
+    /// item that is no tool. Whether a block needs one at all is
+    /// [`requires_correct_tool`](Self::requires_correct_tool); a player's whole answer is
+    /// [`PlayerRef::has_correct_tool_for_drops`](crate::PlayerRef::has_correct_tool_for_drops).
+    /// None as for `replaceable`.
+    pub fn is_correct_tool_for_drops(
+        &self,
+        state: BlockState,
+        stack: &crate::ItemStack,
+    ) -> Option<bool> {
+        self.backend?
+            .block_state_correct_tool_for_drops(state, stack)
+    }
+    /// `BlockState.getPistonPushReaction()`: how a piston treats `state`, read from the
+    /// already-resolved per-state reaction cache without loading chunks or running providers
+    /// again. None as for `replaceable`, or while a `piston_push_reaction` provider is active.
+    pub fn push_reaction(&self, state: BlockState) -> Option<PushReaction> {
+        self.backend?.block_state_push_reaction(state)
+    }
+    /// `IBlockExtension.getEnchantPowerBonus` for `state` alone (with the fixed origin position),
+    /// keeping a provider's non-finite answer unchanged. None as for `replaceable`, or while an
+    /// `enchant_power_bonus` provider is active.
+    pub fn enchant_power_bonus(&self, state: BlockState) -> Option<f32> {
+        self.backend?.block_state_enchant_power_bonus(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mod's test double: a host with no game behind it.
+    struct Double;
+    impl Host for Double {}
+    mod_api::impl_host_areas!(Double);
+
+    #[test]
+    fn a_host_without_a_game_answers_none() {
+        let facts = Double.block_states();
+        let state: BlockState = BlockStateRecord::new(crate::BlockKey(0), 0).into();
+        assert_eq!(facts.replaceable(state), None);
+        assert_eq!(facts.destroy_speed(state), None);
+        assert_eq!(facts.sound(state), None);
+        assert_eq!(facts.has_block_entity(state), None);
+        assert_eq!(facts.map_color(state), None);
+        assert_eq!(facts.map_color_rgba(4), None);
+        assert_eq!(facts.states_of(crate::BlockKey(0)), None);
+        assert_eq!(facts.light_emission(state), None);
+        assert_eq!(facts.friction(state), None);
+        assert_eq!(facts.speed_factor(state), None);
+        assert_eq!(facts.jump_factor(state), None);
+        assert_eq!(facts.is_solid_render(state), None);
+        assert_eq!(facts.propagates_skylight_down(state), None);
+        assert_eq!(facts.is_air(state), None);
+        assert_eq!(facts.is_bonemealable(state), None);
+        assert_eq!(facts.is_fire(state), None);
+        assert_eq!(facts.is_redstone_conductor(state), None);
+        assert_eq!(facts.is_fire(state), None);
+        assert_eq!(facts.requires_correct_tool(state), None);
+        let stack = crate::ItemStack::of(crate::ItemKey(0));
+        assert_eq!(facts.is_correct_tool_for_drops(state, &stack), None);
+        assert_eq!(facts.push_reaction(state), None);
+        assert_eq!(facts.enchant_power_bonus(state), None);
+    }
+}
