@@ -178,6 +178,47 @@ pub struct StudioEntityInfo {
     pub is_mob: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StudioEquipmentSlot {
+    MainHand,
+    OffHand,
+    Feet,
+    Legs,
+    Chest,
+    Head,
+    Body,
+    Saddle,
+}
+
+impl StudioEquipmentSlot {
+    /// Protocol / `horizon_items::equipment` slot ordinal (`0..=7`).
+    pub const fn ordinal(self) -> usize {
+        match self {
+            Self::MainHand => 0,
+            Self::OffHand => 1,
+            Self::Feet => 2,
+            Self::Legs => 3,
+            Self::Chest => 4,
+            Self::Head => 5,
+            Self::Body => 6,
+            Self::Saddle => 7,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StudioItemInfo {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StudioPaintingVariant {
+    pub id: String,
+    pub width: i32,
+    pub height: i32,
+}
+
 /// Metadata for a registered Minecraft sound event resolved at runtime from the user's
 /// local prepared resources / active resource packs (never redistributed by Studio).
 #[derive(Clone, Debug)]
@@ -377,6 +418,32 @@ impl<'g, 'a> StudioGameBridge<'g, 'a> {
         self.game.studio_entity_preview_mesh(kind)
     }
 
+    /// Enumerates all registered Minecraft 26.3 items from Horizon's live registry and active
+    /// item models, sorted alphabetically by namespaced item ID.
+    pub fn list_items(&self) -> Vec<StudioItemInfo> {
+        self.game.studio_list_items()
+    }
+
+    /// Enumerates all registered painting variants (with block width & height) from Horizon's
+    /// live painting registry, sorted alphabetically by namespaced variant ID.
+    pub fn list_painting_variants(&self) -> Vec<StudioPaintingVariant> {
+        self.game.studio_list_painting_variants()
+    }
+
+    /// Builds a 3D preview mesh for any Minecraft 26.3 `item_id` (tools, swords, armor, blocks,
+    /// shields, bows, tridents, torches, apples, banners, skulls, etc.), centered at origin with
+    /// tight `[min, max]` AABB.
+    ///
+    /// All emitted vertices sample Horizon's shared entity/GUI atlas (`renderer.entity_atlas_texture()`),
+    /// with unshaded vertex tint color and packed outward quad normals (`normal[3] = -126 / -127`),
+    /// so both `EntityPreviewPass` and `StudioFrameInject::extra_entity_verts` render them directly.
+    pub fn item_preview_mesh(
+        &self,
+        item_id: &str,
+    ) -> Option<(Vec<horizon_client::mesher::Vertex>, [f32; 3], [f32; 3])> {
+        self.game.studio_item_preview_mesh(item_id)
+    }
+
     pub fn set_editor_paused(&mut self, paused: bool) {
         self.game.studio_set_editor_paused(paused);
     }
@@ -454,6 +521,64 @@ impl<'g, 'a> StudioGameBridge<'g, 'a> {
         custom_name: Option<&str>,
     ) -> Result<u32, String> {
         self.game.studio_summon_entity(kind, pos, custom_name)
+    }
+
+    /// Generalized entity summoning accepting an explicit NBT compound.
+    pub fn summon_entity_nbt(
+        &mut self,
+        kind: &str,
+        pos: glam::DVec3,
+        nbt: horizon_core::nbt::Compound,
+    ) -> Result<u32, String> {
+        self.game.studio_summon_entity_nbt(kind, pos, nbt)
+    }
+
+    /// Places a painting cleanly on the exposed face of `support_cell` facing horizontal normal
+    /// `facing` (`±X` or `±Z`), immediately visible on the next frame and persisted on the server.
+    pub fn summon_painting(
+        &mut self,
+        support_cell: glam::IVec3,
+        facing: glam::IVec3,
+        variant: &str,
+    ) -> Result<u32, String> {
+        self.game
+            .studio_summon_painting(support_cell, facing, variant)
+    }
+
+    /// Places an item frame or glow item frame cleanly on ANY face (`±X`, `±Y`, `±Z`) of
+    /// `support_cell`, optionally pre-populated with `item_id`, immediately visible on the next frame.
+    pub fn summon_item_frame(
+        &mut self,
+        support_cell: glam::IVec3,
+        facing: glam::IVec3,
+        glowing: bool,
+        item_id: Option<&str>,
+    ) -> Result<u32, String> {
+        self.game
+            .studio_summon_item_frame(support_cell, facing, glowing, item_id)
+    }
+
+    /// Updates equipment on mob, armor stand, or player `id` on both the integrated server and
+    /// local client immediately (renders instantaneously in Editor Mode even while paused and
+    /// persists in the saved world). Pass `None` (or `"minecraft:air"`) to clear the slot.
+    pub fn set_entity_equipment(
+        &mut self,
+        id: u32,
+        slot: StudioEquipmentSlot,
+        item_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.game.studio_set_entity_equipment(id, slot, item_id)
+    }
+
+    /// Updates the displayed item and 45-degree rotation step (`0..8`) of Item Frame or Glow Item
+    /// Frame `id` on both the integrated server and local client immediately.
+    pub fn set_item_frame_item(
+        &mut self,
+        id: u32,
+        item_id: Option<&str>,
+        rotation: u8,
+    ) -> Result<(), String> {
+        self.game.studio_set_item_frame_item(id, item_id, rotation)
     }
 
     /// Non-blocking 120 FPS entity steering.

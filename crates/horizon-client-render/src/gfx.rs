@@ -8737,6 +8737,20 @@ impl Renderer {
     pub fn sprite_split(&self) -> u32 {
         self.sprite_split
     }
+    /// Block sprite array views (`sprite_views`) matching [`Self::sprite_split`], for Studio GPU
+    /// structure previews and custom block-mesh passes on Horizon's shared `wgpu::Device`.
+    pub fn block_sprite_views(&self) -> &[wgpu::TextureView] {
+        &self.sprite_views
+    }
+    /// Monotonic generation counter incremented whenever [`Self::block_sprite_views`] is rebuilt
+    /// (e.g. resource pack reload or mipmap/filtering option change).
+    pub fn sprite_views_generation(&self) -> u64 {
+        self.sprite_views_generation
+    }
+    /// Block sprite texture sampler matching Horizon's terrain render pass (`sprite_sampler`).
+    pub fn block_sprite_sampler(&self) -> &wgpu::Sampler {
+        &self.sprite_sampler
+    }
     /// The Mipmap Levels option: block textures sample at most `levels`
     /// reduced copies (0: none).
     pub fn set_mipmap_levels(&mut self, levels: u32) {

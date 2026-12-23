@@ -3,13 +3,16 @@
 
 use super::*;
 use crate::studio_host::{
-    StudioEntityInfo, StudioEntityPose, StudioFrameInject, StudioGameBridge, StudioHost,
-    StudioPoseState, StudioRaycastHit, StudioSoundEventInfo, StudioWorldProjectInfo,
-    StudioWorldProjectRequest, StudioWorldTemplate,
+    StudioEntityInfo, StudioEntityPose, StudioEquipmentSlot, StudioFrameInject, StudioGameBridge,
+    StudioHost, StudioItemInfo, StudioPaintingVariant, StudioPoseState, StudioRaycastHit,
+    StudioSoundEventInfo, StudioWorldProjectInfo, StudioWorldProjectRequest, StudioWorldTemplate,
 };
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use horizon_client::block_edit::Run;
 use horizon_client::containers::BlockEntity;
+use horizon_client::entities::{ItemFrame, Painting};
+use horizon_client::items::ItemStack;
 use horizon_client::title::{FlatLayer, FlatSettings, WorldOptions};
 use horizon_core::nbt::{Compound, Tag};
 use horizon_world::registry::{BlockRegistry, BlockStateId};
@@ -40,6 +43,273 @@ fn validate_folder_name(folder: &str) -> std::result::Result<(), String> {
     match (comps.next(), comps.next()) {
         (Some(Component::Normal(_)), None) => Ok(()),
         _ => Err(format!("invalid world folder name `{folder}`")),
+    }
+}
+
+fn normalize_namespaced_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(':') {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("minecraft:{trimmed}"))
+    }
+}
+
+fn normalize_non_air_item_id(raw: Option<&str>) -> Option<String> {
+    let id = normalize_namespaced_id(raw?)?;
+    (id != "minecraft:air").then_some(id)
+}
+
+fn humanize_item_id(id: &str) -> String {
+    let path = id.split_once(':').map_or(id, |(_, p)| p);
+    path.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = String::with_capacity(part.len());
+                    for c in first.to_uppercase() {
+                        word.push(c);
+                    }
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Converts a horizontal outward face normal (`±X`, `±Z`) to Minecraft's 2D painting facing byte
+/// (`Direction.get2DDataValue`: South=0, West=1, North=2, East=3).
+fn painting_facing_from_normal(normal: glam::IVec3) -> Option<u8> {
+    match normal.to_array() {
+        [0, 0, 1] => Some(0),
+        [-1, 0, 0] => Some(1),
+        [0, 0, -1] => Some(2),
+        [1, 0, 0] => Some(3),
+        _ => None,
+    }
+}
+
+/// Converts any cardinal outward face normal (`±X`, `±Y`, `±Z`) to Minecraft's 3D `Direction` byte
+/// (`Direction.get3DDataValue`: Down=0, Up=1, North=2, South=3, West=4, East=5).
+fn item_frame_facing_from_normal(normal: glam::IVec3) -> Option<u8> {
+    match normal.to_array() {
+        [0, -1, 0] => Some(0),
+        [0, 1, 0] => Some(1),
+        [0, 0, -1] => Some(2),
+        [0, 0, 1] => Some(3),
+        [-1, 0, 0] => Some(4),
+        [1, 0, 0] => Some(5),
+        _ => None,
+    }
+}
+
+fn item_frame_yaw_pitch(facing: u8) -> (f32, f32) {
+    let pitch = match facing {
+        0 => 90.0,
+        1 => -90.0,
+        _ => 0.0,
+    };
+    let yaw = match facing {
+        2 => 180.0,
+        4 => 90.0,
+        5 => 270.0,
+        _ => 0.0,
+    };
+    (yaw, pitch)
+}
+
+fn item_frame_facing_from_yaw_pitch(yaw: f32, pitch: f32) -> u8 {
+    if pitch >= 45.0 {
+        0
+    } else if pitch <= -45.0 {
+        1
+    } else {
+        match ((yaw.rem_euclid(360.0) / 90.0).round() as u8) & 3 {
+            0 => 3, // South
+            1 => 4, // West
+            2 => 2, // North
+            _ => 5, // East
+        }
+    }
+}
+
+fn painting_facing_from_yaw(yaw: f32) -> u8 {
+    ((yaw.rem_euclid(360.0) / 90.0).round() as u8) & 3
+}
+
+fn painting_step_left(facing_2d: u8) -> ([f64; 3], [f64; 3]) {
+    let idx = usize::from(facing_2d & 3);
+    let step = [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]][idx];
+    let left = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]][idx];
+    (step, left)
+}
+
+fn painting_block_pos_from_center(
+    center: glam::DVec3,
+    facing_2d: u8,
+    width: i32,
+    height: i32,
+) -> [i32; 3] {
+    let (s, l) = painting_step_left(facing_2d);
+    let h = if width % 2 == 0 { 0.5 } else { 0.0 };
+    let v = if height % 2 == 0 { 0.5 } else { 0.0 };
+    [
+        (center.x + s[0] * 0.46875 - l[0] * h - 0.5).round() as i32,
+        (center.y - v - 0.5).round() as i32,
+        (center.z + s[2] * 0.46875 - l[2] * h - 0.5).round() as i32,
+    ]
+}
+
+fn item_frame_block_pos_from_center(center: glam::DVec3, facing_3d: u8) -> [i32; 3] {
+    let step = [
+        [0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+    ][usize::from(facing_3d.min(5))];
+    [
+        (center.x + step[0] * 0.46875 - 0.5).round() as i32,
+        (center.y + step[1] * 0.46875 - 0.5).round() as i32,
+        (center.z + step[2] * 0.46875 - 0.5).round() as i32,
+    ]
+}
+
+fn build_painting_nbt(
+    support_cell: glam::IVec3,
+    facing: glam::IVec3,
+    variant: &str,
+) -> std::result::Result<([f64; 3], [i32; 3], u8, Compound), String> {
+    let facing_2d = painting_facing_from_normal(facing).ok_or_else(|| {
+        format!(
+            "painting facing must be a horizontal cardinal unit vector (±X or ±Z), got {facing}"
+        )
+    })?;
+    let hang_cell = support_cell + facing;
+    let hang_arr = hang_cell.to_array();
+    let summon_pos = [
+        f64::from(hang_cell.x) + 0.5,
+        f64::from(hang_cell.y) + 0.5,
+        f64::from(hang_cell.z) + 0.5,
+    ];
+    let mut nbt = Compound::new();
+    nbt.insert("facing".into(), Tag::Byte(facing_2d as i8));
+    nbt.insert("block_pos".into(), Tag::IntArray(hang_arr.to_vec()));
+    if let Some(variant_id) = normalize_namespaced_id(variant) {
+        nbt.insert("variant".into(), Tag::String(variant_id.as_str().into()));
+    }
+    Ok((summon_pos, hang_arr, facing_2d, nbt))
+}
+
+fn build_item_frame_nbt(
+    support_cell: glam::IVec3,
+    facing: glam::IVec3,
+    item_id: Option<&str>,
+) -> std::result::Result<([f64; 3], [i32; 3], u8, Option<ItemStack>, Compound), String> {
+    let facing_3d = item_frame_facing_from_normal(facing).ok_or_else(|| {
+        format!("item frame facing must be a cardinal unit vector (±X, ±Y, ±Z), got {facing}")
+    })?;
+    let hang_cell = support_cell + facing;
+    let hang_arr = hang_cell.to_array();
+    let summon_pos = [
+        f64::from(hang_cell.x) + 0.5,
+        f64::from(hang_cell.y) + 0.5,
+        f64::from(hang_cell.z) + 0.5,
+    ];
+    let stack = normalize_non_air_item_id(item_id).map(|id| ItemStack::new(&id, 1));
+    let mut nbt = Compound::new();
+    nbt.insert("Facing".into(), Tag::Byte(facing_3d as i8));
+    nbt.insert("block_pos".into(), Tag::IntArray(hang_arr.to_vec()));
+    nbt.insert("ItemRotation".into(), Tag::Byte(0));
+    nbt.insert("ItemDropChance".into(), Tag::Float(1.0_f32.to_bits()));
+    nbt.insert("Fixed".into(), Tag::Byte(0));
+    if let Some(item) = &stack {
+        nbt.insert("Item".into(), horizon_items::item_nbt::item_to_nbt(item));
+    }
+    Ok((summon_pos, hang_arr, facing_3d, stack, nbt))
+}
+
+fn apply_player_equipment_slot(
+    game: &mut Game<'_>,
+    slot: StudioEquipmentSlot,
+    stack: Option<ItemStack>,
+) {
+    match slot {
+        StudioEquipmentSlot::MainHand => {
+            if let Some(cell) = game.inventory.get_mut(game.selected) {
+                *cell = stack;
+            }
+        }
+        StudioEquipmentSlot::OffHand => {
+            game.offhand = stack;
+        }
+        StudioEquipmentSlot::Head => {
+            game.armor[0] = stack;
+        }
+        StudioEquipmentSlot::Chest => {
+            game.armor[1] = stack;
+        }
+        StudioEquipmentSlot::Legs => {
+            game.armor[2] = stack;
+        }
+        StudioEquipmentSlot::Feet => {
+            game.armor[3] = stack;
+        }
+        StudioEquipmentSlot::Body => {
+            let _ = game.equipment.set(horizon_items::equipment::BODY, stack);
+        }
+        StudioEquipmentSlot::Saddle => {
+            let _ = game.equipment.set(horizon_items::equipment::SADDLE, stack);
+        }
+    }
+}
+
+/// Emits item quads onto Horizon's shared entity/GUI atlas (`self.gui.atlas.sprites`) with pure
+/// unshaded vertex tint color and packed outward quad normals (`normal[3] = -126 / -127`), so
+/// both `EntityPreviewPass` (custom studio lighting) and `StudioFrameInject::extra_entity_verts`
+/// (`entity.wgsl` cardinal lighting & back-face culling) render every item cleanly.
+struct PreviewItemSink<'a> {
+    out: &'a mut Vec<horizon_client::mesher::Vertex>,
+}
+
+impl horizon_client::item_render::ItemSink for PreviewItemSink<'_> {
+    fn quad(&mut self, q: horizon_client::item_render::ItemQuad) {
+        let [a, r, g, b] = q.color.to_be_bytes();
+        let alpha = if q.translucent { u32::from(a) } else { 0xFF };
+        let color = (alpha << 24) | (u32::from(b) << 16) | (u32::from(g) << 8) | u32::from(r);
+        let n = q.normal.normalize_or(glam::Vec3::Y);
+        let normal = [
+            (n.x.clamp(-1.0, 1.0) * 127.0).round() as i8,
+            (n.y.clamp(-1.0, 1.0) * 127.0).round() as i8,
+            (n.z.clamp(-1.0, 1.0) * 127.0).round() as i8,
+            if q.cull_back { -126 } else { -127 },
+        ];
+        let layer = if q.translucent {
+            horizon_client::gfx::TRANSLUCENT_ITEM_OVERLAY
+        } else {
+            0
+        };
+        let light = 240 | (240 << 8);
+        for (p, uv) in q.pos.iter().zip(q.uv) {
+            self.out.push(horizon_client::mesher::Vertex {
+                normal,
+                pos: p.to_array(),
+                uv,
+                layer,
+                color,
+                light,
+                glint_uv: [0.0, 0.0],
+            });
+        }
     }
 }
 
@@ -648,6 +918,128 @@ impl Game<'_> {
         Some((verts, min, max))
     }
 
+    pub(crate) fn studio_list_items(&self) -> Vec<StudioItemInfo> {
+        let mut ids = BTreeSet::new();
+        let items = self.res.items();
+        for id in items
+            .items
+            .keys()
+            .chain(items.registry_order.iter())
+            .chain(items.order.iter())
+        {
+            if let Some(norm) = normalize_non_air_item_id(Some(id)) {
+                ids.insert(norm);
+            }
+        }
+        let models = &self.pack.item_renderer.models;
+        for id in models.definitions.keys().chain(models.prototypes.keys()) {
+            if let Some(norm) = normalize_non_air_item_id(Some(id)) {
+                ids.insert(norm);
+            }
+        }
+        ids.into_iter()
+            .map(|id| {
+                let display_name = self.studio_format_item_display_name(&id);
+                StudioItemInfo { id, display_name }
+            })
+            .collect()
+    }
+
+    fn studio_format_item_display_name(&self, id: &str) -> String {
+        let key = self.item_description_key(id);
+        if let Some(name) = self.pack.names.get(&key).filter(|n| !n.trim().is_empty()) {
+            return name.to_owned();
+        }
+        if horizon_client::lang::has(&key) {
+            let translated = horizon_client::lang::get(&key);
+            if !translated.trim().is_empty() && translated != key {
+                return translated;
+            }
+        }
+        humanize_item_id(id)
+    }
+
+    pub(crate) fn studio_list_painting_variants(&self) -> Vec<StudioPaintingVariant> {
+        let mut out: Vec<StudioPaintingVariant> = self
+            .painting_variants
+            .all
+            .iter()
+            .filter_map(|v| {
+                let id = normalize_namespaced_id(&v.id)?;
+                Some(StudioPaintingVariant {
+                    id,
+                    width: v.width,
+                    height: v.height,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        out
+    }
+
+    pub(crate) fn studio_item_preview_mesh(
+        &self,
+        item_id: &str,
+    ) -> Option<(Vec<horizon_client::mesher::Vertex>, [f32; 3], [f32; 3])> {
+        use horizon_assets::item_model::DisplayContext;
+        let normalized = normalize_non_air_item_id(Some(item_id))?;
+        let stack = ItemStack::new(&normalized, 1);
+        let mut resolved = None;
+        for ctx in [
+            DisplayContext::Fixed,
+            DisplayContext::Ground,
+            DisplayContext::None,
+        ] {
+            let state = self.resolve_item(&stack, ctx, None, 0);
+            if !state.is_empty() {
+                resolved = Some(state);
+                break;
+            }
+        }
+        let state = resolved?;
+        let mut verts = Vec::new();
+        let mut sink = PreviewItemSink { out: &mut verts };
+        state.submit(
+            &self.pack.item_renderer,
+            &self.gui.atlas.sprites,
+            &self.item_host(),
+            glam::Mat4::IDENTITY,
+            &mut sink,
+        );
+        if verts.is_empty() {
+            return None;
+        }
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for v in &verts {
+            for axis in 0..3 {
+                if v.pos[axis].is_finite() {
+                    min[axis] = min[axis].min(v.pos[axis]);
+                    max[axis] = max[axis].max(v.pos[axis]);
+                }
+            }
+        }
+        if !min.iter().chain(max.iter()).all(|x| x.is_finite()) {
+            return None;
+        }
+        let center = [
+            (min[0] + max[0]) * 0.5,
+            (min[1] + max[1]) * 0.5,
+            (min[2] + max[2]) * 0.5,
+        ];
+        for v in &mut verts {
+            for axis in 0..3 {
+                v.pos[axis] -= center[axis];
+            }
+        }
+        for axis in 0..3 {
+            min[axis] -= center[axis];
+            max[axis] -= center[axis];
+        }
+        Some((verts, min, max))
+    }
+
     pub(crate) fn studio_set_editor_paused(&mut self, paused: bool) {
         self.studio_editor_paused = paused;
         let effective = self.pauses_game();
@@ -1190,7 +1582,11 @@ impl Game<'_> {
 
     pub(crate) fn studio_list_entities(&self) -> Vec<StudioEntityInfo> {
         let mut out = Vec::with_capacity(
-            self.mobs.len() + self.others.len() + self.armor_stands.len(),
+            self.mobs.len()
+                + self.others.len()
+                + self.armor_stands.len()
+                + self.item_frames.len()
+                + self.paintings.len(),
         );
         for m in &self.mobs {
             out.push(StudioEntityInfo {
@@ -1214,6 +1610,42 @@ impl Game<'_> {
                 is_mob: false,
             });
         }
+        for f in &self.item_frames {
+            let (lo, hi) = f.bounds();
+            let (yaw, pitch) = item_frame_yaw_pitch(f.facing);
+            out.push(StudioEntityInfo {
+                id: f.id,
+                kind: f.kind().to_owned(),
+                custom_name: f
+                    .custom_name
+                    .as_ref()
+                    .map(|t| horizon_client::entity_nbt::name_text(t).plain()),
+                position: glam::DVec3::new(
+                    (lo[0] + hi[0]) * 0.5,
+                    (lo[1] + hi[1]) * 0.5,
+                    (lo[2] + hi[2]) * 0.5,
+                ),
+                yaw,
+                pitch,
+                is_mob: false,
+            });
+        }
+        for p in &self.paintings {
+            let (lo, hi) = p.bounds();
+            out.push(StudioEntityInfo {
+                id: p.id,
+                kind: "minecraft:painting".into(),
+                custom_name: None,
+                position: glam::DVec3::new(
+                    (lo[0] + hi[0]) * 0.5,
+                    (lo[1] + hi[1]) * 0.5,
+                    (lo[2] + hi[2]) * 0.5,
+                ),
+                yaw: f32::from(p.facing & 3) * 90.0,
+                pitch: 0.0,
+                is_mob: false,
+            });
+        }
         for o in &self.others {
             out.push(StudioEntityInfo {
                 id: o.id,
@@ -1234,31 +1666,293 @@ impl Game<'_> {
         pos: glam::DVec3,
         custom_name: Option<&str>,
     ) -> std::result::Result<u32, String> {
+        let mut nbt = Compound::new();
+        if let Some(name) = custom_name {
+            nbt.insert("CustomName".into(), Tag::String(name.into()));
+            nbt.insert("CustomNameVisible".into(), Tag::Byte(1));
+        }
+        self.studio_summon_entity_nbt(kind, pos, nbt)
+    }
+
+    pub(crate) fn studio_summon_entity_nbt(
+        &mut self,
+        kind: &str,
+        pos: glam::DVec3,
+        nbt: Compound,
+    ) -> std::result::Result<u32, String> {
+        if !pos.is_finite() {
+            return Err(format!("summon_entity_nbt position must be finite: {pos}"));
+        }
+        let kind_id = normalize_namespaced_id(kind)
+            .ok_or_else(|| "summon_entity_nbt kind cannot be empty".to_owned())?;
         let server = self
             .integrated
             .as_ref()
-            .ok_or_else(|| "no active integrated server for summon_entity".to_owned())?;
-        let kind_id = if kind.contains(':') {
-            kind.to_owned()
-        } else {
-            format!("minecraft:{kind}")
-        };
-        let custom_name = custom_name.map(str::to_owned);
+            .ok_or_else(|| "no active integrated server for summon_entity_nbt".to_owned())?;
         let pos_arr = pos.to_array();
         server
             .call(move |g| {
                 g.in_owner_level(|g| {
-                    let mut nbt = Compound::new();
-                    if let Some(name) = custom_name {
-                        nbt.insert("CustomName".into(), Tag::String(name.as_str().into()));
-                        nbt.insert("CustomNameVisible".into(), Tag::Byte(1));
-                    }
                     let dim_id = g.dim.id();
                     g.summon(dim_id, &kind_id, pos_arr, nbt)
                 })
             })
             .flatten()
             .ok_or_else(|| format!("failed to summon entity `{kind}` at {pos}"))
+    }
+
+    pub(crate) fn studio_summon_painting(
+        &mut self,
+        support_cell: glam::IVec3,
+        facing: glam::IVec3,
+        variant: &str,
+    ) -> std::result::Result<u32, String> {
+        let (summon_pos, hang_arr, facing_2d, nbt) =
+            build_painting_nbt(support_cell, facing, variant)?;
+        let server = self
+            .integrated
+            .as_ref()
+            .ok_or_else(|| "no active integrated server for summon_painting".to_owned())?;
+        let (id, resolved_variant, width, height) = server
+            .call(move |g| {
+                g.in_owner_level(|g| {
+                    let dim_id = g.dim.id();
+                    let id = g.summon(dim_id, "minecraft:painting", summon_pos, nbt)?;
+                    g.world.mark_dirty((hang_arr[0] >> 4, hang_arr[2] >> 4));
+                    let p = g.paintings.iter().find(|p| p.id == id)?;
+                    Some((id, p.variant.to_string(), p.width, p.height))
+                })
+            })
+            .flatten()
+            .ok_or_else(|| {
+                format!("failed to summon painting `{variant}` on {support_cell} facing {facing}")
+            })?;
+        // Mirror immediately on the local client so the painting renders on the next frame
+        // even while Editor Mode is paused; `spawn_remote_object` deduplicates by id once synced.
+        self.paintings.retain(|p| p.id != id);
+        self.paintings.push(Painting {
+            attachment_lifetime: Default::default(),
+            join: Default::default(),
+            id,
+            pos: hang_arr,
+            facing: facing_2d,
+            variant: Arc::from(resolved_variant),
+            width,
+            height,
+            check_interval: 0,
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn studio_summon_item_frame(
+        &mut self,
+        support_cell: glam::IVec3,
+        facing: glam::IVec3,
+        glowing: bool,
+        item_id: Option<&str>,
+    ) -> std::result::Result<u32, String> {
+        let (summon_pos, hang_arr, facing_3d, _, nbt) =
+            build_item_frame_nbt(support_cell, facing, item_id)?;
+        let kind = if glowing {
+            "minecraft:glow_item_frame"
+        } else {
+            "minecraft:item_frame"
+        };
+        let server = self
+            .integrated
+            .as_ref()
+            .ok_or_else(|| "no active integrated server for summon_item_frame".to_owned())?;
+        let (id, spawned_item) = server
+            .call(move |g| {
+                g.in_owner_level(|g| {
+                    let dim_id = g.dim.id();
+                    let id = g.summon(dim_id, kind, summon_pos, nbt)?;
+                    g.world.mark_dirty((hang_arr[0] >> 4, hang_arr[2] >> 4));
+                    let f = g.item_frames.iter().find(|f| f.id == id)?;
+                    Some((id, f.item.clone()))
+                })
+            })
+            .flatten()
+            .ok_or_else(|| {
+                format!("failed to summon `{kind}` on {support_cell} facing {facing}")
+            })?;
+        // Mirror immediately on the local client so the frame & item render on the next frame
+        // even while Editor Mode is paused; `spawn_remote_object` deduplicates by id once synced.
+        self.item_frames.retain(|f| f.id != id);
+        self.item_frames.push(ItemFrame {
+            attachment_lifetime: Default::default(),
+            join: Default::default(),
+            id,
+            pos: hang_arr,
+            facing: facing_3d,
+            glow: glowing,
+            item: spawned_item,
+            rotation: 0,
+            drop_chance: 1.0,
+            fixed: false,
+            invisible: false,
+            check_interval: 0,
+            custom_name: None,
+            random: horizon_core::random::EntityRandom::own(
+                horizon_client::random_source::entity(),
+            ),
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn studio_set_entity_equipment(
+        &mut self,
+        id: u32,
+        slot: StudioEquipmentSlot,
+        item_id: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let server = self
+            .integrated
+            .as_ref()
+            .ok_or_else(|| "no active integrated server for set_entity_equipment".to_owned())?;
+        let stack = normalize_non_air_item_id(item_id).map(|id| ItemStack::new(&id, 1));
+        let slot_ord = slot.ordinal();
+        let is_local_player = id as i32 == self.own_entity_id()
+            || (id == 0
+                && self.player.is_some()
+                && !self.mobs.iter().any(|m| m.id == 0)
+                && !self.armor_stands.iter().any(|a| a.id == 0));
+        let server_stack = stack.clone();
+        let updated = server
+            .call(move |g| {
+                g.in_owner_level(|g| {
+                    if is_local_player {
+                        let owner = g.serving.as_ref().map(|s| s.owner);
+                        if let Some(conn) = g.lan.as_ref().and_then(|host| {
+                            host.hub
+                                .guests
+                                .iter()
+                                .find(|guest| Some(guest.uuid) == owner)
+                                .map(|guest| guest.conn)
+                        }) {
+                            let _ = g.for_player(commands::Target::Guest(conn), |g| {
+                                apply_player_equipment_slot(g, slot, server_stack.clone());
+                                g.apply_equipment();
+                            });
+                            if let Some(host) = g.lan.as_mut()
+                                && let Some(gi) =
+                                    host.hub.guests.iter().position(|guest| guest.conn == conn)
+                            {
+                                host.hub.send_inventory(gi);
+                            }
+                            return true;
+                        }
+                        apply_player_equipment_slot(g, slot, server_stack);
+                        g.apply_equipment();
+                        return true;
+                    }
+                    if let Some(m) = g.mobs.iter_mut().find(|m| m.id == id && !m.removed) {
+                        if !m.set_equipment_stack(slot_ord, server_stack) {
+                            return false;
+                        }
+                        let cx = (m.position.x.floor() as i32) >> 4;
+                        let cz = (m.position.z.floor() as i32) >> 4;
+                        m.needs_sync = true;
+                        g.collect_mob_equipment_attributes(id);
+                        g.world.mark_dirty((cx, cz));
+                        return true;
+                    }
+                    if let Some(a) = g.armor_stands.iter_mut().find(|a| a.id == id) {
+                        if !a.equipment.set(slot_ord, server_stack) {
+                            return false;
+                        }
+                        let cx = (a.position.x.floor() as i32) >> 4;
+                        let cz = (a.position.z.floor() as i32) >> 4;
+                        a.sync_dirty = true;
+                        g.world.mark_dirty((cx, cz));
+                        return true;
+                    }
+                    if let Some(conn) = g.lan.as_ref().and_then(|host| {
+                        host.hub
+                            .guests
+                            .iter()
+                            .find(|guest| guest.entity_id == id as i32)
+                            .map(|guest| guest.conn)
+                    }) {
+                        let _ = g.for_player(commands::Target::Guest(conn), |g| {
+                            apply_player_equipment_slot(g, slot, server_stack.clone());
+                            g.apply_equipment();
+                        });
+                        if let Some(host) = g.lan.as_mut()
+                            && let Some(gi) =
+                                host.hub.guests.iter().position(|guest| guest.conn == conn)
+                        {
+                            host.hub.send_inventory(gi);
+                        }
+                        return true;
+                    }
+                    false
+                })
+            })
+            .unwrap_or(false);
+        if !updated {
+            return Err(format!("entity {id} not found for set_entity_equipment"));
+        }
+        // Mirror immediately on the local client so armor & held items render instantaneously
+        // in Editor Mode even while paused.
+        if is_local_player {
+            apply_player_equipment_slot(self, slot, stack.clone());
+            if let Some(m) = self.player_model.as_mut() {
+                match slot {
+                    StudioEquipmentSlot::MainHand => m.extra.set_main_hand_stack(stack),
+                    StudioEquipmentSlot::OffHand => {
+                        m.extra
+                            .set_slot_stack(horizon_items::equipment::OFFHAND, stack);
+                    }
+                    other => {
+                        m.extra.set_slot_stack(other.ordinal(), stack);
+                    }
+                }
+            }
+        } else if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
+            let _ = m.set_equipment_stack(slot_ord, stack);
+        } else if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) {
+            let _ = a.equipment.set(slot_ord, stack);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn studio_set_item_frame_item(
+        &mut self,
+        id: u32,
+        item_id: Option<&str>,
+        rotation: u8,
+    ) -> std::result::Result<(), String> {
+        let server = self
+            .integrated
+            .as_ref()
+            .ok_or_else(|| "no active integrated server for set_item_frame_item".to_owned())?;
+        let stack = normalize_non_air_item_id(item_id).map(|id| ItemStack::new(&id, 1));
+        let rot = (rotation % 8) as i8;
+        let server_stack = stack.clone();
+        let updated = server
+            .call(move |g| {
+                g.in_owner_level(|g| {
+                    let Some(f) = g.item_frames.iter_mut().find(|f| f.id == id) else {
+                        return false;
+                    };
+                    f.set_item(server_stack);
+                    f.rotation = rot;
+                    let pos = f.pos;
+                    g.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
+                    g.frame_output_changed(pos);
+                    true
+                })
+            })
+            .unwrap_or(false);
+        if !updated {
+            return Err(format!("item frame {id} not found in active level"));
+        }
+        if let Some(f) = self.item_frames.iter_mut().find(|f| f.id == id) {
+            f.set_item(stack);
+            f.rotation = rot;
+        }
+        Ok(())
     }
 
     pub(crate) fn studio_move_entity(
@@ -1350,6 +2044,28 @@ impl Game<'_> {
             a.snap(new_pos, yaw);
             a.pitch = clamped_pitch;
             a.velocity = Vec3::ZERO;
+        } else if let Some(f) = self.item_frames.iter_mut().find(|f| f.id == id) {
+            found_on_client = true;
+            let (lo, hi) = f.bounds();
+            client_old_pos_arr = Some([
+                (lo[0] + hi[0]) * 0.5,
+                (lo[1] + hi[1]) * 0.5,
+                (lo[2] + hi[2]) * 0.5,
+            ]);
+            let new_facing = item_frame_facing_from_yaw_pitch(yaw, clamped_pitch);
+            f.facing = new_facing;
+            f.pos = item_frame_block_pos_from_center(pos, new_facing);
+        } else if let Some(p) = self.paintings.iter_mut().find(|p| p.id == id) {
+            found_on_client = true;
+            let (lo, hi) = p.bounds();
+            client_old_pos_arr = Some([
+                (lo[0] + hi[0]) * 0.5,
+                (lo[1] + hi[1]) * 0.5,
+                (lo[2] + hi[2]) * 0.5,
+            ]);
+            let new_facing = painting_facing_from_yaw(yaw);
+            p.facing = new_facing;
+            p.pos = painting_block_pos_from_center(pos, new_facing, p.width, p.height);
         } else if let Some(i) = self.others.iter().position(|o| o.id == id) {
             found_on_client = true;
             let old = self.others[i].position;
@@ -1458,6 +2174,48 @@ impl Game<'_> {
                             a.pitch = clamped_pitch;
                             a.velocity = Vec3::ZERO;
                             a.vehicle = None;
+                            Some(from)
+                        } else if let Some(f) = g.item_frames.iter_mut().find(|f| f.id == id) {
+                            let (lo, hi) = f.bounds();
+                            let from = [
+                                (lo[0] + hi[0]) * 0.5,
+                                (lo[1] + hi[1]) * 0.5,
+                                (lo[2] + hi[2]) * 0.5,
+                            ];
+                            let old_pos = f.pos;
+                            let new_facing = item_frame_facing_from_yaw_pitch(yaw, clamped_pitch);
+                            f.facing = new_facing;
+                            f.pos = item_frame_block_pos_from_center(
+                                glam::DVec3::from_array(pos_arr),
+                                new_facing,
+                            );
+                            let new_block = f.pos;
+                            g.world.mark_dirty((old_pos[0] >> 4, old_pos[2] >> 4));
+                            g.world.mark_dirty((new_block[0] >> 4, new_block[2] >> 4));
+                            if old_pos != new_block {
+                                g.frame_output_changed(old_pos);
+                                g.frame_output_changed(new_block);
+                            }
+                            Some(from)
+                        } else if let Some(p) = g.paintings.iter_mut().find(|p| p.id == id) {
+                            let (lo, hi) = p.bounds();
+                            let from = [
+                                (lo[0] + hi[0]) * 0.5,
+                                (lo[1] + hi[1]) * 0.5,
+                                (lo[2] + hi[2]) * 0.5,
+                            ];
+                            let old_pos = p.pos;
+                            let new_facing = painting_facing_from_yaw(yaw);
+                            p.facing = new_facing;
+                            p.pos = painting_block_pos_from_center(
+                                glam::DVec3::from_array(pos_arr),
+                                new_facing,
+                                p.width,
+                                p.height,
+                            );
+                            let new_block = p.pos;
+                            g.world.mark_dirty((old_pos[0] >> 4, old_pos[2] >> 4));
+                            g.world.mark_dirty((new_block[0] >> 4, new_block[2] >> 4));
                             Some(from)
                         } else if let Some(i) = g.others.iter().position(|o| o.id == id) {
                             let old = g.others[i].position;
@@ -1568,11 +2326,30 @@ impl Game<'_> {
                     g.others.retain(|o| o.id != id);
                     g.forget_entity(id);
                 }
+                let removed_frame_pos = g
+                    .item_frames
+                    .iter()
+                    .find(|f| f.id == id)
+                    .map(|f| f.pos);
+                let removed_painting_pos = g
+                    .paintings
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.pos);
                 g.dropped.retain(|d| d.id != id);
                 g.orbs.retain(|o| o.id != id);
                 g.creatures.projectiles.retain(|p| p.id != id);
                 g.item_frames.retain(|f| f.id != id);
                 g.paintings.retain(|p| p.id != id);
+                if let Some(pos) = removed_frame_pos {
+                    g.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
+                    g.frame_output_changed(pos);
+                    g.forget_entity(id);
+                }
+                if let Some(pos) = removed_painting_pos {
+                    g.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
+                    g.forget_entity(id);
+                }
                 g.fangs.list.retain(|f| f.id != id);
                 if g.boats.iter().any(|b| b.id == id) {
                     let _ = g.kill_vehicle_object(commands::Target::Boat(id));
@@ -2129,4 +2906,214 @@ pub(super) fn run_studio_event_loop(mut game: Game<'_>, host: Box<dyn StudioHost
         game.native_game_shutting_down();
     }
     result
+}
+
+#[cfg(test)]
+mod studio_phase2_tests {
+    use super::*;
+    use horizon_client::item_render::{Foil, ItemQuad, ItemSink};
+
+    #[test]
+    fn equipment_slot_ordinals_match_horizon_items() {
+        assert_eq!(StudioEquipmentSlot::MainHand.ordinal(), horizon_items::equipment::MAINHAND);
+        assert_eq!(StudioEquipmentSlot::OffHand.ordinal(), horizon_items::equipment::OFFHAND);
+        assert_eq!(StudioEquipmentSlot::Feet.ordinal(), horizon_items::equipment::FEET);
+        assert_eq!(StudioEquipmentSlot::Legs.ordinal(), horizon_items::equipment::LEGS);
+        assert_eq!(StudioEquipmentSlot::Chest.ordinal(), horizon_items::equipment::CHEST);
+        assert_eq!(StudioEquipmentSlot::Head.ordinal(), horizon_items::equipment::HEAD);
+        assert_eq!(StudioEquipmentSlot::Body.ordinal(), horizon_items::equipment::BODY);
+        assert_eq!(StudioEquipmentSlot::Saddle.ordinal(), horizon_items::equipment::SADDLE);
+    }
+
+    #[test]
+    fn painting_facing_and_nbt_round_trip() {
+        let cases = [
+            (glam::IVec3::Z, 0u8, 0.0f32),
+            (glam::IVec3::NEG_X, 1, 90.0),
+            (glam::IVec3::NEG_Z, 2, 180.0),
+            (glam::IVec3::X, 3, 270.0),
+        ];
+        let support = glam::IVec3::new(10, 64, -5);
+        for (normal, expected_facing, expected_yaw) in cases {
+            assert_eq!(painting_facing_from_normal(normal), Some(expected_facing));
+            assert_eq!(painting_facing_from_yaw(expected_yaw), expected_facing);
+            let (summon_pos, hang_arr, facing_2d, mut nbt) =
+                build_painting_nbt(support, normal, "kebab").expect("valid horizontal face");
+            assert_eq!(facing_2d, expected_facing);
+            assert_eq!(hang_arr, (support + normal).to_array());
+            nbt.insert(
+                "Pos".into(),
+                Tag::List(
+                    summon_pos
+                        .into_iter()
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .collect(),
+                ),
+            );
+            let parsed = horizon_client::entity_nbt::painting_from_nbt(&Tag::Compound(nbt))
+                .expect("painting_from_nbt parses built NBT");
+            assert_eq!(parsed, (hang_arr, expected_facing, Some("minecraft:kebab".into())));
+        }
+        assert_eq!(painting_facing_from_normal(glam::IVec3::Y), None);
+        assert_eq!(painting_facing_from_normal(glam::IVec3::NEG_Y), None);
+        assert_eq!(painting_facing_from_normal(glam::IVec3::new(1, 0, 1)), None);
+        assert_eq!(painting_facing_from_normal(glam::IVec3::ZERO), None);
+    }
+
+    #[test]
+    fn item_frame_facing_yaw_pitch_and_nbt_round_trip() {
+        let cases = [
+            (glam::IVec3::NEG_Y, 0u8),
+            (glam::IVec3::Y, 1),
+            (glam::IVec3::NEG_Z, 2),
+            (glam::IVec3::Z, 3),
+            (glam::IVec3::NEG_X, 4),
+            (glam::IVec3::X, 5),
+        ];
+        let support = glam::IVec3::new(-3, 70, 12);
+        for (normal, expected_facing) in cases {
+            assert_eq!(item_frame_facing_from_normal(normal), Some(expected_facing));
+            let (yaw, pitch) = item_frame_yaw_pitch(expected_facing);
+            assert_eq!(item_frame_facing_from_yaw_pitch(yaw, pitch), expected_facing);
+            let (summon_pos, hang_arr, facing_3d, stack, mut nbt) =
+                build_item_frame_nbt(support, normal, Some("diamond_sword"))
+                    .expect("valid cardinal face");
+            assert_eq!(facing_3d, expected_facing);
+            assert_eq!(hang_arr, (support + normal).to_array());
+            assert_eq!(
+                stack.as_ref().map(|s| &*s.item),
+                Some("minecraft:diamond_sword")
+            );
+            nbt.insert("id".into(), Tag::String("minecraft:glow_item_frame".into()));
+            nbt.insert(
+                "Pos".into(),
+                Tag::List(
+                    summon_pos
+                        .into_iter()
+                        .map(|v| Tag::Double(v.to_bits()))
+                        .collect(),
+                ),
+            );
+            let parsed = horizon_client::entity_nbt::item_frame_from_nbt(&Tag::Compound(nbt), 42)
+                .expect("item_frame_from_nbt parses built NBT");
+            assert_eq!(parsed.id, 42);
+            assert_eq!(parsed.pos, hang_arr);
+            assert_eq!(parsed.facing, expected_facing);
+            assert!(parsed.glow);
+            assert_eq!(parsed.rotation, 0);
+            assert_eq!(
+                parsed.item.as_ref().map(|s| &*s.item),
+                Some("minecraft:diamond_sword")
+            );
+        }
+        let (_, _, _, empty_stack, empty_nbt) =
+            build_item_frame_nbt(support, glam::IVec3::Z, Some("minecraft:air")).unwrap();
+        assert!(empty_stack.is_none());
+        assert!(!empty_nbt.contains_key(&"Item".into()));
+        assert_eq!(item_frame_facing_from_normal(glam::IVec3::ZERO), None);
+        assert_eq!(item_frame_facing_from_normal(glam::IVec3::new(1, 1, 0)), None);
+    }
+
+    #[test]
+    fn hanging_center_to_block_pos_inverts_bounds_exactly() {
+        for facing in 0u8..4 {
+            for (width, height) in [(1, 1), (2, 1), (1, 2), (2, 2), (4, 3)] {
+                let p = Painting {
+                    attachment_lifetime: Default::default(),
+                    join: Default::default(),
+                    id: 1,
+                    pos: [12, 65, -8],
+                    facing,
+                    variant: Arc::from("minecraft:kebab"),
+                    width,
+                    height,
+                    check_interval: 0,
+                };
+                let (lo, hi) = p.bounds();
+                let center = glam::DVec3::new(
+                    (lo[0] + hi[0]) * 0.5,
+                    (lo[1] + hi[1]) * 0.5,
+                    (lo[2] + hi[2]) * 0.5,
+                );
+                assert_eq!(
+                    painting_block_pos_from_center(center, facing, width, height),
+                    p.pos,
+                    "painting facing={facing} size={width}x{height}"
+                );
+            }
+        }
+        for facing in 0u8..6 {
+            let f = ItemFrame {
+                attachment_lifetime: Default::default(),
+                join: Default::default(),
+                id: 2,
+                pos: [-4, 80, 19],
+                facing,
+                glow: false,
+                item: None,
+                rotation: 0,
+                drop_chance: 1.0,
+                fixed: false,
+                invisible: false,
+                check_interval: 0,
+                custom_name: None,
+                random: horizon_core::random::EntityRandom::own(
+                    horizon_client::random_source::entity(),
+                ),
+            };
+            let (lo, hi) = f.bounds();
+            let center = glam::DVec3::new(
+                (lo[0] + hi[0]) * 0.5,
+                (lo[1] + hi[1]) * 0.5,
+                (lo[2] + hi[2]) * 0.5,
+            );
+            assert_eq!(
+                item_frame_block_pos_from_center(center, facing),
+                f.pos,
+                "item_frame facing={facing}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_name_helpers_and_preview_sink_packing() {
+        assert_eq!(
+            normalize_namespaced_id("diamond_sword").as_deref(),
+            Some("minecraft:diamond_sword")
+        );
+        assert_eq!(
+            normalize_namespaced_id("custom:staff").as_deref(),
+            Some("custom:staff")
+        );
+        assert_eq!(normalize_non_air_item_id(Some("air")), None);
+        assert_eq!(normalize_non_air_item_id(Some("minecraft:air")), None);
+        assert_eq!(humanize_item_id("minecraft:diamond_sword"), "Diamond Sword");
+        assert_eq!(humanize_item_id("minecraft:glow_item_frame"), "Glow Item Frame");
+
+        let mut verts = Vec::new();
+        let mut sink = PreviewItemSink { out: &mut verts };
+        sink.quad(ItemQuad {
+            pos: [
+                glam::Vec3::new(0.0, 0.0, 0.0),
+                glam::Vec3::new(1.0, 0.0, 0.0),
+                glam::Vec3::new(1.0, 1.0, 0.0),
+                glam::Vec3::new(0.0, 1.0, 0.0),
+            ],
+            uv: [[0.1, 0.2], [0.3, 0.2], [0.3, 0.4], [0.1, 0.4]],
+            foil_uv: [[0.0; 2]; 4],
+            gui_glint_uv: None,
+            normal: glam::Vec3::Z,
+            color: 0x0011_2233, // bare RGB tint (alpha 0) on cutout quad -> alpha forced to 0xFF
+            foil: Foil::None,
+            light_emission: 0,
+            cull_back: true,
+            translucent: false,
+            oit: false,
+        });
+        assert_eq!(verts.len(), 4);
+        assert_eq!(verts[0].normal, [0, 0, 127, -126]);
+        assert_eq!(verts[0].color, 0xFF33_2211);
+        assert_eq!(verts[0].light, 240 | (240 << 8));
+        assert_eq!(verts[0].layer, 0);
+    }
 }
