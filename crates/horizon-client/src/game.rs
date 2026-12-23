@@ -987,7 +987,7 @@ impl FallingVertexCache {
     }
 }
 
-struct Game<'a> {
+pub(crate) struct Game<'a> {
     /// What ticking by regions keeps (`regions.rs`).
     regions: regions::RegionState,
     /// Shared with an integrated server; `collision` and `motion` borrow from it.
@@ -1174,6 +1174,18 @@ struct Game<'a> {
     split_window: bool,
     /// This view's corner in its shared window; cursor warps include the offset.
     view_at: [u32; 2],
+    /// Running embedded in-process under an external [`crate::studio_host::StudioHost`].
+    studio_hosted: bool,
+    /// Studio Editor Mode pause (freezes simulation without opening Horizon's Esc pause menu).
+    studio_editor_paused: bool,
+    /// Only when `true` may Horizon capture/hide the OS cursor while `studio_hosted` is active.
+    studio_allow_cursor_capture: bool,
+    /// Working game directory captured at startup for [`crate::studio_host::StudioGameBridge::game_dir`].
+    studio_game_dir: PathBuf,
+    /// Per-frame Studio overrides and overlays returned by `StudioHost::on_pre_frame`.
+    studio_inject: crate::studio_host::StudioFrameInject,
+    /// Pending post-open world template stamp / gamerule freeze applied once origin chunk loads.
+    studio_pending_post_open: Option<studio_bridge::PendingPostOpen>,
     /// Splitscreen: what it draws over this player's view (its badge, questions, notices).
     split_hud: split::Hud,
     /// Splitscreen: this player's own Microsoft account session (one of the launcher's other
@@ -1944,8 +1956,8 @@ struct Game<'a> {
     /// lifecycle reaches the hooks through it (`last_server.rs`).
     last_server: horizon_client::last_server::LastServer,
     /// Replay playback (game/replay.rs), and Horizon Studio's editor on it (game/studio.rs).
-    pub(super) replay: replay::Replay,
-    pub(super) studio: studio::Studio,
+    replay: replay::Replay,
+    studio: studio::Studio,
     /// This world is open to the network (game/lan.rs).
     lan: Option<lan::LanHost>,
     /// Single player's server thread, which `remote` is connected to.
@@ -3165,7 +3177,7 @@ impl Game<'_> {
     /// blocks) that reads no entity and writes nothing: the guests of the level are not listed (their boxes,
     /// fire places, hooks and open menus stay empty). The rain check of every player each tick asked through
     /// `with_level`, which walked every guest several times for each player.
-    pub(super) fn with_level_alone<R>(
+    fn with_level_alone<R>(
         &mut self,
         f: impl FnOnce(&Behaviours, &mut GameLevel<'_>, &mut Ticks) -> R,
     ) -> R {
@@ -3410,7 +3422,7 @@ impl Game<'_> {
     /// player of it listed, each time) is built only when the block is of that class. Where the call is
     /// left out, what `with_level` does around its callback is done all the same: the stateful entity
     /// table before, the spill and the queued particles and sounds after.
-    pub(super) fn with_level_at_class<R: Default>(
+    fn with_level_at_class<R: Default>(
         &mut self,
         pos: [i32; 3],
         class: horizon_world::level::classes::Class,
@@ -5500,8 +5512,15 @@ impl Game<'_> {
         if !self.ui.hide_gui {
             self.native_render_gui_pre(&mut gui_canceled);
         }
+        let studio_hide_hud = self.studio_inject.suppress_vanilla_hud
+            || self
+                .studio_inject
+                .camera_override
+                .as_ref()
+                .is_some_and(|c| c.hide_hud);
         // RenderGuiEvent.Pre: a mod's cancel hides the HUD as F1 does.
-        let show_hud = !self.ui.hide_gui && !gui_canceled && !self.replay.playing();
+        let show_hud =
+            !self.ui.hide_gui && !gui_canceled && !self.replay.playing() && !studio_hide_hud;
         // Hud.extractRenderState asks `Screen.isInGameUi` twice: such a screen
         // defers the subtitles over itself, and keeps them while F1 hides the
         // rest of the HUD.
@@ -9051,7 +9070,9 @@ impl Game<'_> {
         let camera_alpha = self.clock.camera_fraction();
         self.apply_requested_camera_type();
         let vanilla = self.camera_view(camera_alpha as f32);
-        let mod_camera = !self.shows_panorama() && !self.studio.flying();
+        let mod_camera = !self.shows_panorama()
+            && !self.studio.flying()
+            && self.studio_inject.camera_override.is_none();
         let view = vanilla.map(|view| {
             if mod_camera {
                 self.native_camera_pose_now(camera_alpha as f32, view)
@@ -9268,8 +9289,21 @@ impl Game<'_> {
             Vec::new()
         };
         pr.lap("pr_native_visuals");
+        let studio_roll = self
+            .studio_inject
+            .camera_override
+            .as_ref()
+            .map_or(0.0, |ov| ov.roll);
+        let studio_hide_hud = self.studio_inject.suppress_vanilla_hud
+            || self
+                .studio_inject
+                .camera_override
+                .as_ref()
+                .is_some_and(|ov| ov.hide_hud);
         let view = if self.studio.flying() {
             glam::Mat4::from_quat(self.camera_orientation().conjugate())
+        } else if studio_roll.abs() > 1e-5 {
+            horizon_client::camera::view_matrix_rolled(view_yaw, view_pitch, studio_roll)
         } else {
             horizon_client::camera::view_matrix(view_yaw, view_pitch)
         };
@@ -9279,7 +9313,7 @@ impl Game<'_> {
         if debug_crosshair_drawn(
             self.debug_crosshair(),
             self.camera_type.is_first_person(),
-            self.ui.hide_gui,
+            self.ui.hide_gui || studio_hide_hud,
             self.shows_panorama(),
             self.overlay_holds_view(),
         ) {
@@ -9293,8 +9327,41 @@ impl Game<'_> {
                 crosshair.turn_on_top(at, turn.as_dmat4());
             }
         }
-        let debug_lines = horizon_client::gizmos::camera_relative(&lines, at, view);
-        let debug_lines_on_top = horizon_client::gizmos::camera_relative(&on_top, at, view);
+        let studio_rebase = self
+            .studio_inject
+            .geometry_origin
+            .map(|o| (o - camera).as_vec3())
+            .unwrap_or(glam::Vec3::ZERO);
+        let studio_needs_rebase = studio_rebase.length_squared() > 1e-10;
+        let mut debug_lines = horizon_client::gizmos::camera_relative(&lines, at, view);
+        let mut debug_lines_on_top = horizon_client::gizmos::camera_relative(&on_top, at, view);
+        if !self.shows_panorama() {
+            if studio_needs_rebase {
+                debug_lines.extend(self.studio_inject.debug_lines.iter().map(|l| {
+                    let mut out = *l;
+                    out[0] += studio_rebase.x;
+                    out[1] += studio_rebase.y;
+                    out[2] += studio_rebase.z;
+                    out[3] += studio_rebase.x;
+                    out[4] += studio_rebase.y;
+                    out[5] += studio_rebase.z;
+                    out
+                }));
+                debug_lines_on_top.extend(self.studio_inject.debug_lines_on_top.iter().map(|l| {
+                    let mut out = *l;
+                    out[0] += studio_rebase.x;
+                    out[1] += studio_rebase.y;
+                    out[2] += studio_rebase.z;
+                    out[3] += studio_rebase.x;
+                    out[4] += studio_rebase.y;
+                    out[5] += studio_rebase.z;
+                    out
+                }));
+            } else {
+                debug_lines.extend_from_slice(&self.studio_inject.debug_lines);
+                debug_lines_on_top.extend_from_slice(&self.studio_inject.debug_lines_on_top);
+            }
+        }
         let debug_crosshair = horizon_client::gizmos::camera_relative(&crosshair.on_top, at, view);
         // LevelExtractor.extractBlockOutline: model translucency controls draw order;
         // no outline when an entity is targeted (Minecraft.hitResult an EntityHitResult).
@@ -9311,7 +9378,7 @@ impl Game<'_> {
             || adventure
             || spectator_hit.is_some_and(|h| self.block_outline_allowed(&h));
         let outline = if block_outline_drawn(
-            self.ui.hide_gui,
+            self.ui.hide_gui || studio_hide_hud,
             self.entity_targeted(),
             can_build,
             self.shows_panorama(),
@@ -9397,7 +9464,11 @@ impl Game<'_> {
         } else {
             self.fov_degrees(camera_alpha as f32, camera.to_array())
         };
-        let camera_effects = fov::camera_effects_enabled(title, self.studio.flying());
+        let roll = if title { 0.0 } else { studio_roll };
+        let camera_effects = fov::camera_effects_enabled(
+            title,
+            self.studio.flying() || self.studio_inject.camera_override.is_some(),
+        );
         let bob = if !camera_effects {
             glam::Mat4::IDENTITY
         } else {
@@ -9485,14 +9556,112 @@ impl Game<'_> {
         if let Some(renderer) = self.renderer.as_mut().filter(|_| !title) {
             renderer.set_cube_capture_eye(eye.map_or(camera, |e| e.0));
         }
-        self.view_frustum =
-            self.world_view_frustum(camera, [fov_degrees, yaw, pitch], bob * spin, depth_far);
+        if let Some(renderer) = self.renderer.as_mut() {
+            if title {
+                renderer.set_studio_views(Vec::new());
+                renderer.set_studio_spotlight(None);
+            } else {
+                renderer.set_studio_views(self.studio_inject.extra_views.clone());
+                let resolved_spotlight = self.studio_inject.spotlight.and_then(|spot| {
+                    let range = if spot.range.is_finite() {
+                        spot.range.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let intensity = if spot.intensity.is_finite() {
+                        spot.intensity.clamp(0.0, 4.0)
+                    } else {
+                        0.0
+                    };
+                    if range <= 0.0 || intensity <= 0.0 {
+                        return None;
+                    }
+                    let view_inv = view.inverse();
+                    let right = view_inv.transform_vector3(glam::Vec3::X);
+                    let up = view_inv.transform_vector3(glam::Vec3::Y);
+                    let fwd = view_inv
+                        .transform_vector3(glam::Vec3::NEG_Z)
+                        .normalize_or_zero();
+                    let (rel_pos, dir) = if spot.follow_camera {
+                        let [ox, oy, oz] = spot.camera_offset;
+                        let ox = if ox.is_finite() { ox } else { 0.0 };
+                        let oy = if oy.is_finite() { oy } else { 0.0 };
+                        let oz = if oz.is_finite() { oz } else { 0.0 };
+                        let mut offset = right * ox + up * oy + fwd * oz;
+                        if offset.length_squared() > 1e-6 {
+                            let probe = camera + offset.as_dvec3();
+                            let state = self.world.block(
+                                probe.x.floor() as i32,
+                                probe.y.floor() as i32,
+                                probe.z.floor() as i32,
+                            );
+                            if self.res.facts().get(state).solid_render {
+                                offset = glam::Vec3::ZERO;
+                            }
+                        }
+                        (offset, fwd)
+                    } else {
+                        let rel = (spot.position - camera).as_vec3();
+                        let d = spot.direction.normalize_or_zero();
+                        if !rel.is_finite() || d.length_squared() < 1e-6 {
+                            return None;
+                        }
+                        (rel, d)
+                    };
+                    if !rel_pos.is_finite() || dir.length_squared() < 1e-6 {
+                        return None;
+                    }
+                    let inner_cos = if spot.inner_cos.is_finite() {
+                        spot.inner_cos.clamp(-1.0, 1.0)
+                    } else {
+                        0.97
+                    };
+                    let outer_cos = if spot.outer_cos.is_finite() {
+                        spot.outer_cos.clamp(-1.0, (inner_cos - 0.001).max(-1.0))
+                    } else {
+                        (inner_cos - 0.12).max(-1.0)
+                    };
+                    let scale_channel = |c: f32| {
+                        if c.is_finite() {
+                            c.clamp(0.0, 2.0) * intensity
+                        } else {
+                            intensity
+                        }
+                    };
+                    Some(horizon_client::gfx::StudioSpotlightUniform {
+                        pos_range: [rel_pos.x, rel_pos.y, rel_pos.z, range],
+                        dir_inner: [dir.x, dir.y, dir.z, inner_cos],
+                        color_outer: [
+                            scale_channel(spot.color[0]),
+                            scale_channel(spot.color[1]),
+                            scale_channel(spot.color[2]),
+                            outer_cos,
+                        ],
+                    })
+                });
+                renderer.set_studio_spotlight(resolved_spotlight);
+            }
+        }
+        self.view_frustum = self.world_view_frustum_rolled(
+            camera,
+            [fov_degrees, yaw, pitch],
+            roll,
+            bob * spin,
+            depth_far,
+        );
         // The world is jittered by the player's TAA or by a pack's `[frame] jitter`.
         let jittered =
             self.settings.horizon.taa || self.renderer.as_ref().is_some_and(|r| r.pack_jitters());
         let billboard_frustum = if jittered {
             self.renderer.as_ref().map(|r| {
-                r.camera_frustum_with_jitter(fov_degrees, yaw, pitch, bob * spin, depth_far)
+                r.camera_frustum_with_jitter_rolled(
+                    fov_degrees,
+                    yaw,
+                    pitch,
+                    roll,
+                    bob * spin,
+                    depth_far,
+                )
             })
         } else {
             self.view_frustum
@@ -9539,6 +9708,48 @@ impl Game<'_> {
         // Particles blended additively (resource packs' Polytone ones, #11486), from the
         // render that built `entities`.
         let mut additive = self.particles.take_additive();
+        if !title {
+            if studio_needs_rebase {
+                additive.extend(self.studio_inject.additive_verts.iter().map(|v| {
+                    let mut out = *v;
+                    out.pos[0] += studio_rebase.x;
+                    out.pos[1] += studio_rebase.y;
+                    out.pos[2] += studio_rebase.z;
+                    out
+                }));
+            } else {
+                additive.extend_from_slice(&self.studio_inject.additive_verts);
+            }
+            if !self.studio_inject.extra_entity_verts.is_empty() {
+                let start = entities.len() as u32;
+                // Isolate Studio overlay vertices from the previous real entity's motion/shadow span.
+                self.mark_motion(start as usize, 0);
+                if studio_needs_rebase {
+                    entities.extend(self.studio_inject.extra_entity_verts.iter().map(|v| {
+                        let mut out = *v;
+                        out.pos[0] += studio_rebase.x;
+                        out.pos[1] += studio_rebase.y;
+                        out.pos[2] += studio_rebase.z;
+                        out
+                    }));
+                } else {
+                    entities.extend_from_slice(&self.studio_inject.extra_entity_verts);
+                }
+                if self.pack_ids.is_some() {
+                    let mut spans = self.entity_spans.borrow_mut();
+                    let span = horizon_client::gfx::pack_draw::EntitySpan {
+                        start,
+                        stage: horizon_shaders::render_stage("ENTITIES"),
+                        id: 0,
+                        ..Default::default()
+                    };
+                    match spans.last_mut() {
+                        Some(last) if last.start == span.start => *last = span,
+                        _ => spans.push(span),
+                    }
+                }
+            }
+        }
         // The dragon is drawn in every dimension, as any entity: a dragon
         // summoned outside the End (the server's AddEntity) is shown too.
         if !title {
@@ -9631,10 +9842,59 @@ impl Game<'_> {
             &mut world_geometry,
             &mut entities,
         );
-        let colored_lights = if self.title.is_none() {
+        let mut colored_lights = if self.title.is_none() {
             visuals.finish(self, camera)
         } else {
             Vec::new()
+        };
+        let mut studio_dynamic_lights = Vec::new();
+        if !title {
+            let rebased_lights_start = colored_lights.len();
+            if studio_needs_rebase {
+                colored_lights.extend(self.studio_inject.colored_lights.iter().map(|c| {
+                    let mut out = *c;
+                    out[0][0] += studio_rebase.x;
+                    out[0][1] += studio_rebase.y;
+                    out[0][2] += studio_rebase.z;
+                    out
+                }));
+            } else {
+                colored_lights.extend_from_slice(&self.studio_inject.colored_lights);
+            }
+            let injected_lights = &colored_lights[rebased_lights_start..];
+            if !injected_lights.is_empty() {
+                studio_dynamic_lights.reserve(
+                    self.dynamic_lights.len() + injected_lights.len(),
+                );
+                studio_dynamic_lights.extend_from_slice(&self.dynamic_lights);
+                for c in injected_lights {
+                    let [x, y, z, radius] = c[0];
+                    let intensity = c[1][3];
+                    if x.is_finite()
+                        && y.is_finite()
+                        && z.is_finite()
+                        && radius > 0.0
+                        && intensity.is_finite()
+                        && intensity > 0.0
+                    {
+                        let level = (intensity * 10.0).clamp(4.0, 15.0);
+                        studio_dynamic_lights.push([x, y, z, level]);
+                    }
+                }
+                if studio_dynamic_lights.len() > 1 {
+                    studio_dynamic_lights.sort_by(|a, b| {
+                        let da = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+                        let db = b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
+                        da.total_cmp(&db)
+                    });
+                    studio_dynamic_lights.truncate(horizon_client_render::dynamic_light::MAX);
+                }
+            }
+        }
+        let dynamic_lights: &[[f32; 4]] = if studio_dynamic_lights.is_empty() {
+            &self.dynamic_lights
+        } else {
+            &studio_dynamic_lights
         };
         // Map textures and font glyphs changed while building this frame's
         // geometry (game/blocks/maps/mod.rs, world text) upload with this batch; draining
@@ -9657,10 +9917,18 @@ impl Game<'_> {
             camera,
             yaw,
             pitch,
+            roll,
             fov_degrees,
             eye: eye.filter(|_| !title).map_or(camera, |e| e.0),
             eye_rotation: eye.filter(|_| !title).map_or([yaw, pitch], |e| e.1),
-            first_person: eye.is_none() || title || !self.view.detached,
+            first_person: eye.is_none()
+                || title
+                || (!self.view.detached
+                    && !self
+                        .studio_inject
+                        .camera_override
+                        .as_ref()
+                        .is_some_and(|ov| ov.show_player_body)),
             bob,
             spin,
             sky,
@@ -9738,7 +10006,7 @@ impl Game<'_> {
             entity_spans: &entity_spans,
             skin: skin.pending().then_some(&skin),
             glowing: &glowing,
-            dynamic_lights: &self.dynamic_lights,
+            dynamic_lights,
             colored_lights: &colored_lights,
             emissive_layers: &emissive_layers,
             lightning: horizon_client::gfx::lightning::Input {
@@ -10186,7 +10454,9 @@ impl Game<'_> {
                     }
                 }
                 WindowEvent::Resized(size) => {
-                    if let Some(r) = &mut self.renderer {
+                    if !self.studio_hosted
+                        && let Some(r) = &mut self.renderer
+                    {
                         r.resize(size.width, size.height);
                     }
                 }
@@ -10414,7 +10684,9 @@ impl Game<'_> {
                     horizon_client::preedit::set_preedit(None)
                 }
                 WindowEvent::Resized(size) => {
-                    if let Some(r) = &mut self.renderer {
+                    if !self.studio_hosted
+                        && let Some(r) = &mut self.renderer
+                    {
                         r.resize(size.width, size.height);
                     }
                     self.observe_fullscreen();
@@ -11862,6 +12134,12 @@ impl<'a> Game<'a> {
             keyboard_mouse: true,
             split_window: false,
             view_at: [0, 0],
+            studio_hosted: false,
+            studio_editor_paused: false,
+            studio_allow_cursor_capture: false,
+            studio_game_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            studio_inject: Default::default(),
+            studio_pending_post_open: None,
             split_hud: Default::default(),
             split_auth: None,
             focused: true,
@@ -12484,7 +12762,30 @@ pub(crate) fn run_with(
     native: horizon_mod_package::runtime::Runtime,
     packages: horizon_mod_package::selection::StartupPackages,
 ) -> Result<()> {
+    run_with_inner(options, native, packages, None)
+}
+
+pub(crate) fn run_with_studio(
+    options: Options,
+    native: horizon_mod_package::runtime::Runtime,
+    packages: horizon_mod_package::selection::StartupPackages,
+    host: Box<dyn crate::studio_host::StudioHost>,
+) -> Result<()> {
+    run_with_inner(options, native, packages, Some(host))
+}
+
+fn run_with_inner(
+    options: Options,
+    native: horizon_mod_package::runtime::Runtime,
+    packages: horizon_mod_package::selection::StartupPackages,
+    studio_host: Option<Box<dyn crate::studio_host::StudioHost>>,
+) -> Result<()> {
     let mut options = Options::read(options)?;
+    if studio_host.is_some() {
+        options.offscreen = true;
+        options.paced_by_split = true;
+        options.no_pause = true;
+    }
     options.mods.native = Arc::new(native);
     options.mods.startup_packages = Some(Arc::new(packages));
     if options.execution_role == execution_role::ExecutionRole::DedicatedServer
@@ -12674,7 +12975,7 @@ pub(crate) fn run_with(
     horizon_client::lan::recipe_snapshot::set_cache_dir(cache_dir.clone());
     horizon_client::hud::decode_cache::set_cache_dir(&cache_dir);
     Behaviours::set_cache_dir(cache_dir);
-    if !synchronous_startup(&options) {
+    if studio_host.is_none() && !synchronous_startup(&options) {
         return run_loading(options, early_settings, vanilla_root, None, started);
     }
     let mut pack_error = None;
@@ -12733,7 +13034,10 @@ pub(crate) fn run_with(
             );
             game.settings.save(&Game::options_path());
         }
-        run_event_loop(game)?;
+        match studio_host {
+            Some(host) => studio_bridge::run_studio_event_loop(game, host)?,
+            None => run_event_loop(game)?,
+        }
     }
     Ok(())
 }
@@ -12938,6 +13242,26 @@ pub(crate) fn in_own_process(name: &str, body: impl FnOnce()) {
 }
 
 impl Game<'_> {
+    /// Sub-tick interpolated player eye camera `(position, yaw, pitch)` using the live camera
+    /// partial tick and eye height.
+    pub(crate) fn studio_player_render_camera(&self) -> Option<(glam::DVec3, f32, f32)> {
+        if let Some(ov) = &self.studio_inject.camera_override {
+            return Some((ov.position, ov.yaw, ov.pitch));
+        }
+        let p = self.player.as_ref()?;
+        let partial = self.clock.camera_fraction().clamp(0.0, 1.0);
+        let eye_h = f64::from(
+            self.view.eye_height_old
+                + (self.view.eye_height - self.view.eye_height_old) * partial as f32,
+        );
+        let eye_h = if eye_h > 0.01 { eye_h } else { 1.62 };
+        let pos = glam::DVec3::new(
+            self.previous_position.x + (p.position.x - self.previous_position.x) * partial,
+            self.previous_position.y + (p.position.y - self.previous_position.y) * partial + eye_h,
+            self.previous_position.z + (p.position.z - self.previous_position.z) * partial,
+        );
+        Some((pos, self.yaw, self.pitch))
+    }
     fn presence_status(&self) -> horizon_client::social::PresenceStatus {
         use horizon_client::social::PresenceStatus;
         if self.integrated.is_some() {

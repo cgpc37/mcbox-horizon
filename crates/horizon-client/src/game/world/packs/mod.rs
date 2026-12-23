@@ -639,6 +639,9 @@ impl Game<'_> {
         // New GPU textures: a renderer built from the reloaded resources; the
         // sections are uploaded again as they are meshed.
         if let Some(mut renderer) = renderer {
+            if self.studio_hosted {
+                renderer.paced_elsewhere = true;
+            }
             // The old one's size: a splitscreen player's view is smaller than the window the new
             // one was sized from (it drew a window-sized frame into the view, cut off).
             if let Some(old) = &self.renderer {

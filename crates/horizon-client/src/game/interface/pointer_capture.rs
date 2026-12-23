@@ -75,14 +75,15 @@ impl Game<'_> {
             && !self.is_published()
             && !self.has_split_players()
             && self.title.is_none()
-            && top_screen_pauses(
-                // A dialog (and its warning or waiting screen) is the
-                // screen Minecraft set, over whatever was open.
-                self.dialog_open().then(|| self.dialogs.pauses_world()),
-                self.book.as_ref().map(|book| book.pauses_world()),
-                self.screen.is_pause_screen(),
-                self.win_screen_pauses(),
-            )
+            && ((self.studio_editor_paused && !self.shows_panorama())
+                || top_screen_pauses(
+                    // A dialog (and its warning or waiting screen) is the
+                    // screen Minecraft set, over whatever was open.
+                    self.dialog_open().then(|| self.dialogs.pauses_world()),
+                    self.book.as_ref().map(|book| book.pauses_world()),
+                    self.screen.is_pause_screen(),
+                    self.win_screen_pauses(),
+                ))
     }
     /// A screen open over gameplay while `screen` stays `Playing`: a book or
     /// lectern, a sign, a server dialog, the code of conduct, a link or
@@ -111,6 +112,7 @@ impl Game<'_> {
             .is_some_and(|t| t.elapsed() > Duration::from_millis(500))
             && self.control.is_none()
             && self.screen == Screen::Playing
+            && !self.studio_hosted
             && !self.remote_screen_up()
             && !studio_suppresses_focus_pause(self.replay.playing(), self.studio.flying())
             && self.player.is_some()
@@ -380,7 +382,8 @@ impl Game<'_> {
             scripted_run: self.scripted_run(),
             keeps_pointer: self.server_packs.prompt.is_some()
                 || self.dialog_open()
-                || self.command_prompt.is_some(),
+                || self.command_prompt.is_some()
+                || (self.studio_hosted && !self.studio_allow_cursor_capture),
         }
     }
     /// `MouseHandler.grabMouse` for vanilla's own callers that grab with no
@@ -503,6 +506,9 @@ impl Game<'_> {
     /// of a frame: the cursor the frame's widgets asked for, set on the window
     /// only when it changes.
     pub(super) fn apply_cursor_icon(&mut self) {
+        if self.studio_hosted && !self.studio_allow_cursor_capture {
+            return;
+        }
         use horizon_client::widgets::Cursor;
         let wanted = horizon_client::widgets::take_cursor();
         // The widgets under the keyboard's hidden pointer aren't under the
@@ -529,6 +535,9 @@ impl Game<'_> {
     }
     /// LevelLoadingScreen.onClose -> Gui.setScreen(null) -> grabMouse.
     pub(super) fn capture_loaded_world(&mut self) {
+        if self.studio_hosted && !self.studio_allow_cursor_capture {
+            return;
+        }
         // Loading may finish after focus was lost or another screen opened.
         if self.title.is_none() && self.screen == Screen::Playing {
             self.capture_vanilla_grab();

@@ -135,6 +135,13 @@ impl Game<'_> {
         let (sprite, rect) = model
             .and_then(|m| m.skin.as_deref())
             .and_then(|skin| sprites.get_key_value(skin))
+            .or_else(|| {
+                if slim {
+                    sprites.get_key_value("entity/player/slim/alex")
+                } else {
+                    sprites.get_key_value("entity/player/wide/steve")
+                }
+            })
             .or_else(|| sprites.get_key_value("entity/player/wide/steve"))?;
         Some((sprite.as_str(), rect, slim))
     }
@@ -159,7 +166,28 @@ impl Game<'_> {
         partial: f32,
         out: &mut Vec<Vertex>,
     ) {
-        if mod_api::__private::listened(mod_api::HookId::RenderArm) {
+        let z_rot = if left { -0.1 } else { 0.1 };
+        self.first_person_arm_with_z_rot(left, m, z_rot, false, light, partial, out);
+    }
+    /// Renders the player's own `left` or right Minecraft skin arm (including its 2nd-layer sleeve)
+    /// with an explicit internal `z_rot` in radians.
+    ///
+    /// When `center_local` is `true` (used by `StudioFirstPersonMode::AdaptMinecraftHands`), the
+    /// arm's torso offset (`±5/16, +2/16, 0`) is removed and the arm mesh is centered around its own
+    /// geometric midpoint `(0, 0, 0)` before applying `z_rot` and `m`, so both wide and slim arms
+    /// span `X ∈ [-0.125, +0.125]` (slim `±0.09375`), `Y ∈ [-0.375, +0.375]` (shoulder at `-0.375`,
+    /// fist/wrist at `+0.375`), `Z ∈ [-0.125, +0.125]` (palm/front at `-0.125`, back at `+0.125`).
+    pub(super) fn first_person_arm_with_z_rot(
+        &self,
+        left: bool,
+        m: glam::Mat4,
+        z_rot: f32,
+        center_local: bool,
+        light: u32,
+        partial: f32,
+        out: &mut Vec<Vertex>,
+    ) {
+        if !center_local && mod_api::__private::listened(mod_api::HookId::RenderArm) {
             let eye = self.eye_position().unwrap_or_default();
             let mut draw = BlockEntityDraw::posed(
                 partial,
@@ -190,15 +218,57 @@ impl Game<'_> {
         let Some(arm) = self.res.player_arm(slim, left).as_ref() else {
             return;
         };
-        let z_rot = if left { -0.1 } else { 0.1 };
-        let pose = |p: &horizon_client::mobs::Part| {
-            let mut pose = p.pose;
-            pose[3] = 0.0;
-            pose[4] = 0.0;
-            pose[5] = if p.name == arm.name { z_rot } else { 0.0 };
-            pose
-        };
-        horizon_client::mobs::render_model(arm, m, &pose, [r.u0, r.v0, r.u1, r.v1], light, 0, out);
+        if center_local {
+            // Wide arms span x in [-3..1] (right) or [-1..3] (left), slim in [-2..1] / [-1..2];
+            // all arms span y in [-2..10] (center +4) and z in [-2..2] (center 0).
+            let x_center = match (left, slim) {
+                (false, false) => 1.0,
+                (false, true) => 0.5,
+                (true, false) => -1.0,
+                (true, true) => -0.5,
+            };
+            let centered_m = m
+                * glam::Mat4::from_rotation_z(z_rot)
+                * glam::Mat4::from_translation(glam::Vec3::new(x_center, -4.0, 0.0) / 16.0);
+            let pose = |p: &horizon_client::mobs::Part| {
+                let mut pose = p.pose;
+                if p.name == arm.name {
+                    pose[0] = 0.0;
+                    pose[1] = 0.0;
+                    pose[2] = 0.0;
+                }
+                pose[3] = 0.0;
+                pose[4] = 0.0;
+                pose[5] = 0.0;
+                pose
+            };
+            horizon_client::mobs::render_model(
+                arm,
+                centered_m,
+                &pose,
+                [r.u0, r.v0, r.u1, r.v1],
+                light,
+                0,
+                out,
+            );
+        } else {
+            let pose = |p: &horizon_client::mobs::Part| {
+                let mut pose = p.pose;
+                pose[3] = 0.0;
+                pose[4] = 0.0;
+                pose[5] = if p.name == arm.name { z_rot } else { 0.0 };
+                pose
+            };
+            horizon_client::mobs::render_model(
+                arm,
+                m,
+                &pose,
+                [r.u0, r.v0, r.u1, r.v1],
+                light,
+                0,
+                out,
+            );
+        }
     }
     /// FirstPersonHandsAndItemsRenderer: the right arm or the held items of
     /// both hands in view space, converted to camera-relative world space,
@@ -207,6 +277,14 @@ impl Game<'_> {
     pub(super) fn hand_geometry(&mut self, alpha: f64) -> (Vec<Vertex>, Vec<(u32, i32)>) {
         let mut out = Vec::new();
         let mut runs = Vec::new();
+        if self
+            .studio_inject
+            .camera_override
+            .as_ref()
+            .is_some_and(|ov| ov.hide_hand)
+        {
+            return (out, runs);
+        }
         // F1 hides both; a native HUD mode may keep the hands visible. The
         // replay player's hands remain visible in first person; freecam has
         // no player-view hand.
@@ -225,6 +303,159 @@ impl Game<'_> {
             return (out, runs);
         }
         let a = alpha as f32;
+        match &self.studio_inject.first_person_mode {
+            crate::studio_host::StudioFirstPersonMode::HideVanilla => {
+                return (out, runs);
+            }
+            crate::studio_host::StudioFirstPersonMode::AdaptMinecraftHands {
+                left_arm,
+                right_arm,
+                extra_hand_verts,
+                extra_hand_additive_verts,
+                bob_scale,
+            } => {
+                let sway_scale = if bob_scale.is_finite() {
+                    bob_scale.clamp(0.0, 1.5)
+                } else {
+                    1.0
+                };
+                let (cam_yaw, cam_pitch) = self
+                    .studio_inject
+                    .camera_override
+                    .as_ref()
+                    .map_or((self.view.y_rot, self.view.x_rot), |ov| (ov.yaw, ov.pitch));
+                let [sway_x, sway_y] = self.sway.rotation(a, cam_pitch, cam_yaw);
+                let to_world = horizon_client::camera::view_matrix(cam_yaw, cam_pitch).inverse()
+                    * glam::Mat4::from_rotation_x((sway_x * sway_scale).to_radians())
+                    * glam::Mat4::from_rotation_y((sway_y * sway_scale).to_radians());
+                let eye = self.eye_position().unwrap_or_default();
+                let light = self.world.light(
+                    eye[0].floor() as i32,
+                    eye[1].floor() as i32,
+                    eye[2].floor() as i32,
+                );
+                let sky_level = u32::from(light >> 4);
+                let mut block_level = u32::from(light & 15);
+                if self.studio_inject.spotlight.is_some() {
+                    // Gently illuminate the player's own hands & held viewmodel when the
+                    // flashlight spotlight is active so they remain readable in dark rooms.
+                    block_level = block_level.max(10);
+                }
+                let adapted_packed = (sky_level * 16) | ((block_level * 16) << 8);
+                let arm_matrix =
+                    |pose: &crate::studio_host::StudioFirstPersonArmPose| -> glam::Mat4 {
+                        let [tx, ty, tz] = pose.translation;
+                        let [rx, ry, rz] = pose.rotation_deg;
+                        let [sx, sy, sz] = pose.scale;
+                        let t = glam::Vec3::new(
+                            if tx.is_finite() { tx } else { 0.0 },
+                            if ty.is_finite() { ty } else { 0.0 },
+                            if tz.is_finite() { tz } else { 0.0 },
+                        );
+                        let rot = glam::Mat4::from_euler(
+                            glam::EulerRot::YXZ,
+                            if ry.is_finite() { ry.to_radians() } else { 0.0 },
+                            if rx.is_finite() { rx.to_radians() } else { 0.0 },
+                            if rz.is_finite() { rz.to_radians() } else { 0.0 },
+                        );
+                        let s = glam::Vec3::new(
+                            if sx.is_finite() && sx.abs() > 1e-4 {
+                                sx
+                            } else {
+                                1.0
+                            },
+                            if sy.is_finite() && sy.abs() > 1e-4 {
+                                sy
+                            } else {
+                                1.0
+                            },
+                            if sz.is_finite() && sz.abs() > 1e-4 {
+                                sz
+                            } else {
+                                1.0
+                            },
+                        );
+                        to_world * glam::Mat4::from_translation(t) * rot * glam::Mat4::from_scale(s)
+                    };
+                if !self.own_invisible() {
+                    for (left, arm_pose) in [(true, left_arm.as_ref()), (false, right_arm.as_ref())]
+                    {
+                        if let Some(pose) = arm_pose
+                            && pose.visible
+                        {
+                            runs.push((out.len() as u32, 0));
+                            let m = arm_matrix(pose);
+                            let z_rot = if pose.z_rot_rad.is_finite() {
+                                pose.z_rot_rad
+                            } else if left {
+                                -0.1
+                            } else {
+                                0.1
+                            };
+                            self.first_person_arm_with_z_rot(
+                                left,
+                                m,
+                                z_rot,
+                                true,
+                                adapted_packed,
+                                a,
+                                &mut out,
+                            );
+                        }
+                    }
+                }
+                if !extra_hand_verts.is_empty() {
+                    runs.push((out.len() as u32, 0));
+                    out.reserve(extra_hand_verts.len());
+                    for v in extra_hand_verts {
+                        let mut tv = *v;
+                        tv.pos = to_world
+                            .transform_point3(glam::Vec3::from_array(v.pos))
+                            .to_array();
+                        if v.normal[0] != 0 || v.normal[1] != 0 || v.normal[2] != 0 {
+                            let n = glam::Vec3::new(
+                                f32::from(v.normal[0]) / 127.0,
+                                f32::from(v.normal[1]) / 127.0,
+                                f32::from(v.normal[2]) / 127.0,
+                            );
+                            let tn = to_world.transform_vector3(n).normalize_or_zero();
+                            tv.normal = [
+                                (tn.x.clamp(-1.0, 1.0) * 127.0) as i8,
+                                (tn.y.clamp(-1.0, 1.0) * 127.0) as i8,
+                                (tn.z.clamp(-1.0, 1.0) * 127.0) as i8,
+                                v.normal[3],
+                            ];
+                        }
+                        if tv.light == 0 {
+                            tv.light = adapted_packed;
+                        }
+                        out.push(tv);
+                    }
+                }
+                if !extra_hand_additive_verts.is_empty() {
+                    // Render emissive viewmodel lenses directly inside the depth-cleared `hand`
+                    // pass with unlit full-bright overlay (`2`) so they share the exact
+                    // `hand_fov_degrees` projection and never detach or clip into nearby walls.
+                    runs.push((out.len() as u32, 0));
+                    out.reserve(extra_hand_additive_verts.len());
+                    for v in extra_hand_additive_verts {
+                        let mut tv = *v;
+                        tv.pos = to_world
+                            .transform_point3(glam::Vec3::from_array(v.pos))
+                            .to_array();
+                        tv.normal = [0; 4];
+                        tv.light = (15 << 4) | ((15 << 4) << 8);
+                        tv.layer = (v.layer & !0xFFFF) | 2;
+                        out.push(tv);
+                    }
+                }
+                for vertex in &mut out {
+                    vertex.layer &= !horizon_client::gfx::OIT_ENTITY;
+                }
+                return (out, runs);
+            }
+            crate::studio_host::StudioFirstPersonMode::Vanilla => {}
+        }
         let interpolated_pitch = self.player_model.as_ref().map_or(self.pitch, |model| {
             model.previous_head_pitch + a * (self.pitch - model.previous_head_pitch)
         });

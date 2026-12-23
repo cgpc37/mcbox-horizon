@@ -1233,6 +1233,17 @@ impl Game<'_> {
     /// the owner's level, at the owner permission level. The feedback goes to
     /// the owner's chat and is returned.
     pub(super) fn owner_console_command(&mut self, command: &str) -> Vec<String> {
+        self.owner_console_command_inner(command, true)
+    }
+
+    /// Runs a command in the owner's level identically to [`Self::owner_console_command`],
+    /// collecting feedback lines for the caller without broadcasting command feedback into the
+    /// player's visible in-game chat HUD (used by MC Rust Studio internal runtime actions).
+    pub(super) fn owner_console_command_silent(&mut self, command: &str) -> Vec<String> {
+        self.owner_console_command_inner(command, false)
+    }
+
+    fn owner_console_command_inner(&mut self, command: &str, send_to_chat: bool) -> Vec<String> {
         // Test-only, as on the dedicated console: sync the randoms on this server thread, in the owner's level.
         #[cfg(feature = "state-digest")]
         if let Some(rest) = command.trim_start_matches('/').strip_prefix("digest-sync")
@@ -1281,6 +1292,10 @@ impl Game<'_> {
                 let command = command.strip_prefix('/').unwrap_or(command).to_owned();
                 let lines = self.in_entered_turn(swap, |game| {
                     game.as_console(|g| {
+                        let prev_broadcast = g.console_broadcast;
+                        if !send_to_chat {
+                            g.console_broadcast = Some(false);
+                        }
                         g.chat_capture = Some(Vec::new());
                         // A command a native mod registered goes to the mods
                         // first, as the owner's own chat does (the console is
@@ -1288,6 +1303,7 @@ impl Game<'_> {
                         if !g.perform_native_command(conn, 4, command.trim()) {
                             g.run_command(&command);
                         }
+                        g.console_broadcast = prev_broadcast;
                         g.chat_capture.take().unwrap_or_default()
                     })
                 });
@@ -1300,7 +1316,7 @@ impl Game<'_> {
                 self.announce_guest_advancements();
                 for line in lines {
                     out.push(line.plain());
-                    if let Some(host) = self.lan.as_ref() {
+                    if send_to_chat && let Some(host) = self.lan.as_ref() {
                         host.hub.send_to(
                             conn,
                             &horizon_protocol::packets::play::Clientbound::SystemChat(
@@ -1314,7 +1330,11 @@ impl Game<'_> {
                         );
                     }
                 }
-                self.send_admin_feedback(Some(conn));
+                if send_to_chat {
+                    self.send_admin_feedback(Some(conn));
+                } else {
+                    self.admin_feedback.clear();
+                }
             }
             if theirs != back
                 && let Err(e) = self.enter_level(back)

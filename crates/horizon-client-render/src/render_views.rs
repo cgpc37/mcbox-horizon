@@ -45,6 +45,12 @@ pub struct WorldView {
     pub parent: Option<u64>,
     /// The level the view draws ([`WorldView::with_level`]); `None` is the player's own.
     pub level: Option<LevelRef>,
+    /// Optional orthographic half-height in world blocks: when `Some(h)` with `h > 0.0`,
+    /// the view uses a reversed-Z orthographic projection covering `[-h*aspect, +h*aspect] x [-h, +h]`.
+    pub ortho_half_height: Option<f32>,
+    /// When `true`, the view also draws the frame's `debug_lines` and `debug_lines_on_top`
+    /// (3D editor gizmos, camera frustums, and splines).
+    pub include_debug_lines: bool,
 }
 
 impl WorldView {
@@ -68,6 +74,22 @@ impl WorldView {
             mirror: false,
             parent: None,
             level: None,
+            ortho_half_height: None,
+            include_debug_lines: false,
+        }
+    }
+
+    pub fn with_ortho_half_height(self, half_height: f32) -> Self {
+        Self {
+            ortho_half_height: Some(half_height),
+            ..self
+        }
+    }
+
+    pub fn with_debug_lines(self, include_debug_lines: bool) -> Self {
+        Self {
+            include_debug_lines,
+            ..self
         }
     }
 
@@ -125,11 +147,13 @@ impl WorldView {
         let finite = self.camera.is_finite()
             && [self.yaw, self.pitch, self.roll]
                 .iter()
-                .all(|v| v.is_finite());
+                .all(|v| v.is_finite())
+            && self.ortho_half_height.is_none_or(f32::is_finite);
         let in_side = |limit: u32| self.size.iter().all(|&s| (1..=limit).contains(&s));
+        let is_ortho = self.ortho_half_height.is_some_and(|h| h > 0.0);
         if !finite {
             Some(WorldViewRefusalReason::NotFinite)
-        } else if !(1.0..=170.0).contains(&self.fov_degrees) {
+        } else if !is_ortho && !(1.0..=170.0).contains(&self.fov_degrees) {
             Some(WorldViewRefusalReason::FieldOfView(self.fov_degrees))
         } else if !in_side(MAX_WORLD_VIEW_SIDE) {
             Some(WorldViewRefusalReason::Side(self.size))
@@ -790,6 +814,21 @@ mod tests {
         assert_eq!(
             views.push(view(1, 70.0, [64, 64]).with_level(Some(now))),
             refused(1, R::Level)
+        );
+    }
+
+    #[test]
+    fn orthographic_and_debug_line_views_validate_cleanly() {
+        let mut views = WorldViews::new(MAX_WORLD_VIEW_SIDE);
+        let ortho = view(10, 0.0, [320, 180])
+            .with_ortho_half_height(24.0)
+            .with_debug_lines(true);
+        assert_eq!(views.push(ortho), Ok(()));
+        assert_eq!(views.views()[0].ortho_half_height, Some(24.0));
+        assert!(views.views()[0].include_debug_lines);
+        assert_eq!(
+            views.push(view(11, 70.0, [64, 64]).with_ortho_half_height(f32::NAN)),
+            refused(11, R::NotFinite)
         );
     }
 }

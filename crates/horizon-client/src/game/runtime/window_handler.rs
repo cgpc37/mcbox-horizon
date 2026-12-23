@@ -624,7 +624,7 @@ impl ApplicationHandler for Game<'_> {
             attributes
                 .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
                 .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
-                .with_visible(!self.options.offscreen)
+                .with_visible(!self.options.offscreen || self.studio_hosted)
                 .with_active(!agent_started),
         ) {
             Ok(w) => Arc::new(w),
@@ -641,7 +641,10 @@ impl ApplicationHandler for Game<'_> {
         }
         drop(window_step);
         match self.new_renderer(window.clone()) {
-            Ok(r) => {
+            Ok(mut r) => {
+                if self.studio_hosted {
+                    r.paced_elsewhere = true;
+                }
                 self.renderer = Some(r);
                 self.world_renderer_ready = true;
                 self.apply_first_launch_preset();

@@ -1177,6 +1177,59 @@ fn decode(
     }
     Some((pcm.samples, pcm.rate, pcm.source_channels.min(2) as u16))
 }
+
+/// Decodes raw OGG/Vorbis bytes into interleaved f32 PCM `(samples, sample_rate, channels)`
+/// for MC Rust Studio's local legal Minecraft sound playback and waveform rendering.
+pub fn decode_ogg_bytes(bytes: &[u8]) -> Option<(Vec<f32>, u32, u16)> {
+    use symphonia::core::{
+        audio::SampleBuffer, codecs::DecoderOptions, formats::FormatOptions, io::MediaSourceStream,
+        meta::MetadataOptions, probe::Hint,
+    };
+    let file = std::io::Cursor::new(bytes.to_vec());
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("ogg");
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let mut format = probed.format;
+    let track = format.default_track()?;
+    let id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .ok()?;
+    let mut samples = Vec::new();
+    let mut rate = 44_100;
+    let mut channels = 0u16;
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != id {
+            continue;
+        }
+        let Ok(decoded) = decoder.decode(&packet) else {
+            continue;
+        };
+        let spec = *decoded.spec();
+        rate = spec.rate;
+        channels = spec.channels.count().min(2) as u16;
+        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        buf.copy_interleaved_ref(decoded);
+        let src_channels = spec.channels.count();
+        if src_channels <= 2 {
+            samples.extend_from_slice(buf.samples());
+        } else {
+            for frame in buf.samples().chunks_exact(src_channels) {
+                samples.push(frame[0]);
+                samples.push(frame[1]);
+            }
+        }
+    }
+    (channels != 0 && !samples.is_empty()).then_some((samples, rate, channels))
+}
 /// A sound file without its variant number (`mob/creeper/say2.ogg` is `mob/creeper/say`): each
 /// player's game picks its own variant of the same event.
 // ponytail: variants named by a trailing number, as vanilla's are; the event name if a pack breaks it.
@@ -2883,7 +2936,7 @@ impl Audio {
     }
     /// Sync the volume options, refreshing the categories that changed
     /// (the option sliders' `refreshCategoryVolume`).
-    fn sync_volumes(&mut self) {
+    pub fn sync_volumes(&mut self) {
         let mut volumes = [self.master; 11];
         for (i, v) in volumes.iter_mut().enumerate().skip(1) {
             *v = crate::settings::source_volume(i);
@@ -3294,6 +3347,29 @@ impl Audio {
         // the sender lets it finish without populating the new generation's cache.
         self.backend.decoder = None;
         self.backend.cache = Arc::new(Mutex::new(SoundCache::default()));
+    }
+    /// Resolves a registered sound event deterministically with `seed` and reads its raw `.ogg`
+    /// bytes straight from the active local `ResourceSource` (e.g. `.local/prepared-26.3` or
+    /// active resource packs), returning `(ogg_bytes, relative_asset_path)`.
+    pub fn resolve_sound_ogg_bytes(&self, event: &str, seed: i64) -> Option<(Vec<u8>, String)> {
+        let trimmed = event.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let normalized = if trimmed.contains(':') {
+            trimmed.to_owned()
+        } else {
+            format!("minecraft:{trimmed}")
+        };
+        let mut rng = LegacyRandom::new(seed);
+        let sound = self.engine.registry.sound(&normalized, &mut rng)?;
+        if sound.location.is_empty() || sound.location == "minecraft:empty" {
+            return None;
+        }
+        let (namespace, path) = sound.path();
+        let rel = format!("assets/{namespace}/{path}");
+        let bytes = self.backend.root.read(&rel).ok()?;
+        Some((bytes, rel))
     }
     /// Reserve the seed of a local level request before its cancellable hooks run.
     pub fn next_sound_seed(&mut self) -> i64 {

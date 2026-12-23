@@ -2383,6 +2383,7 @@ mod tests {
         let renderer = crate::gfx::view::View::screen(
             frame.yaw,
             frame.pitch,
+            frame.roll,
             frame.fov_degrees,
             window[0] / window[1],
             frame.depth_far,

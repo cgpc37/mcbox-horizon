@@ -452,6 +452,7 @@ fn vis_corner(pos: vec3<f32>, rest: vec3<u32>, uv_step: f32) -> VisCorner {
     t.color += b.z * v2.color;
     t.spherical += b.z * v2.spherical;
     t.cylindrical += b.z * v2.cylindrical;
+    t.clip = in.clip;
     if inst_vis < 1.0 {
         let full_range = 16.0;
         let vis0 = mix(1.0, inst_vis, clamp((length(pos0) - full_range) / full_range, 0.0, 1.0));

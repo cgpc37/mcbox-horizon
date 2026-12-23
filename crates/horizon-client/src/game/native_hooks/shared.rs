@@ -2390,8 +2390,21 @@ impl Game<'_> {
         draw: impl FnOnce(&mut Self, &mut HudBatch) -> R,
     ) -> Option<R> {
         self.draw_mod_gui_layers(Some(layer), batch);
-        let mut canceled = false;
-        self.native_gui_layer_pre(layer, batch, &mut canceled);
+        let studio_hidden = self.studio_inject.suppress_vanilla_hud
+            || self
+                .studio_inject
+                .camera_override
+                .as_ref()
+                .is_some_and(|c| c.hide_hud)
+            || self
+                .studio_inject
+                .hidden_hud_layers
+                .iter()
+                .any(|id| id == layer);
+        let mut canceled = studio_hidden;
+        if !canceled {
+            self.native_gui_layer_pre(layer, batch, &mut canceled);
+        }
         let start = batch.vertices.len();
         let drawn = (!canceled).then(|| draw(self, batch));
         let vertices = batch.vertices.get(start..).unwrap_or_default();

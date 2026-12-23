@@ -42,6 +42,12 @@ struct Globals {
     // The world warp (gfx/world_warp.rs `WorldWarp::uniform`): [0].x 1 with one, [1] its
     // parameters.
     world_warp: array<vec4<f32>, 2>,
+    // Studio real-time directional spotlight: xyz camera-relative origin, w max reach (<= 0 disables).
+    spotlight_pos_range: vec4<f32>,
+    // xyz normalized world-space forward direction, w cos(inner hotspot half-angle).
+    spotlight_dir_inner: vec4<f32>,
+    // xyz linear RGB color * intensity, w cos(outer penumbra half-angle).
+    spotlight_color_outer: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> globals: Globals;
 // The world warp (gfx/world_warp.rs, `Globals.world_warp`): the bend a mod gives every
@@ -129,6 +135,24 @@ fn native_colored_light(pos: vec3<f32>) -> vec3<f32> {
     }
     return min(rgb, vec3(1.0));
 }
+fn studio_spotlight(pos: vec3<f32>) -> vec3<f32> {
+    let range = globals.spotlight_pos_range.w;
+    if range <= 0.0 { return vec3(0.0); }
+    let to_p = pos - globals.spotlight_pos_range.xyz;
+    let dist = length(to_p);
+    if dist >= range { return vec3(0.0); }
+    let dir = to_p / max(dist, 0.001);
+    let cos_a = dot(dir, globals.spotlight_dir_inner.xyz);
+    let outer = globals.spotlight_color_outer.w;
+    let inner = max(globals.spotlight_dir_inner.w, outer + 0.001);
+    let wide_outer = max(outer - 0.14, -1.0);
+    let core = smoothstep(outer, inner, cos_a);
+    let flood = smoothstep(wide_outer, outer, cos_a) * 0.28;
+    let beam = max(core, flood);
+    let dist_att = pow(max(0.0, 1.0 - dist / range), 1.35);
+    let spill = pow(max(0.0, 1.0 - dist / 4.2), 1.5) * 0.24 * smoothstep(-0.35, 0.45, cos_a);
+    return globals.spotlight_color_outer.rgb * (beam * dist_att + spill);
+}
 fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     overlay: u32, color: vec4<f32>, light: vec4<u32>, normal: vec4<f32>) -> Out {
     return world_vertex(true, position, uv, overlay, color, light, normal);
@@ -150,6 +174,9 @@ fn world_vertex(bent: bool, position: vec3<f32>, uv: vec2<f32>,
     out.light_color = select(lm, vec4(1.0), unlit);
     if globals.colored_count.x > 0u && !unlit {
         out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)), out.light_color.a);
+    }
+    if globals.spotlight_pos_range.w > 0.0 && !unlit {
+        out.light_color = vec4(min(out.light_color.rgb + studio_spotlight(position), vec3(1.15)), out.light_color.a);
     }
     // Overlay 6 (beacon beams): the light bytes carry the sprite's v range; 11 and 12
     // (cracks): the destroy stage sprite's origin.

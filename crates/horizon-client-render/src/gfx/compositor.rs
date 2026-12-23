@@ -49,6 +49,73 @@ impl Renderer {
         self.offscreen.as_ref()
     }
 
+    /// Creates a configured swapchain surface for `window` on this renderer's own wgpu
+    /// `Instance`, `Adapter`, and `Device`, so an external Studio UI (`egui-wgpu`) can
+    /// present while sampling `offscreen_frame()` with zero CPU copies.
+    pub fn create_studio_surface(
+        &self,
+        window: Arc<Window>,
+    ) -> Result<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)> {
+        let surface = self.instance.create_surface(window.clone())?;
+        let caps = surface.get_capabilities(&self.adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let size = window.inner_size();
+        let max = self.device.limits().max_texture_dimension_2d;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.clamp(1, max),
+            height: size.height.clamp(1, max),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::default(),
+        };
+        surface.configure(&self.device, &config);
+        Ok((surface, config))
+    }
+
+    /// Uploads a sub-rectangle of RGBA8 pixels into the shared 2D entity atlas texture
+    /// (used by MC Rust Studio to hot-load custom 64x64 Minecraft player skins at runtime).
+    pub fn upload_entity_atlas_rect(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        let Some(tex) = &self.hud.atlas_texture else {
+            return false;
+        };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
+    }
+
     /// Splitscreen turned off: a compositor's surface, set aside for the renderer that draws on
     /// the window again (it takes it, as after `release_surface`).
     pub fn take_back(&self, compositor: Compositor) {

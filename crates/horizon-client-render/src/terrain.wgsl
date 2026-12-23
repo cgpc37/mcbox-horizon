@@ -49,6 +49,12 @@ struct Globals {
     // The world warp (gfx/world_warp.rs `WorldWarp::uniform`): [0].x 1 with one, [1] its
     // parameters.
     world_warp: array<vec4<f32>, 2>,
+    // Studio real-time directional spotlight: xyz camera-relative origin, w max reach (<= 0 disables).
+    spotlight_pos_range: vec4<f32>,
+    // xyz normalized world-space forward direction, w cos(inner hotspot half-angle).
+    spotlight_dir_inner: vec4<f32>,
+    // xyz linear RGB color * intensity, w cos(outer penumbra half-angle).
+    spotlight_color_outer: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> globals: Globals;
 // The world warp (gfx/world_warp.rs, `Globals.world_warp`): the bend a mod gives every
@@ -361,6 +367,48 @@ fn native_colored_light(pos: vec3<f32>) -> vec3<f32> {
         rgb += color.rgb * max(0.0, 1.0 - distance(pos, at.xyz) / at.w) * color.a;
     }
     return min(rgb, vec3(1.0));
+}
+fn studio_view_ray(ndc: vec2<f32>) -> vec3<f32> {
+    let mirror_x = select(1.0, globals.world_view.x, globals.world_view.x != 0.0);
+    return normalize((globals.inverse_view * vec4(ndc.x * mirror_x * globals.misc.z * globals.misc.w,
+        ndc.y * globals.misc.w, -1.0, 0.0)).xyz);
+}
+fn studio_spotlight(pos: vec3<f32>) -> vec3<f32> {
+    let range = globals.spotlight_pos_range.w;
+    if range <= 0.0 { return vec3(0.0); }
+    let to_p = pos - globals.spotlight_pos_range.xyz;
+    let dist = length(to_p);
+    if dist >= range { return vec3(0.0); }
+    let dir = to_p / max(dist, 0.001);
+    let cos_a = dot(dir, globals.spotlight_dir_inner.xyz);
+    let outer = globals.spotlight_color_outer.w;
+    let inner = max(globals.spotlight_dir_inner.w, outer + 0.001);
+    let wide_outer = max(outer - 0.14, -1.0);
+    let core = smoothstep(outer, inner, cos_a);
+    let flood = smoothstep(wide_outer, outer, cos_a) * 0.28;
+    let beam = max(core, flood);
+    let dist_att = pow(max(0.0, 1.0 - dist / range), 1.35);
+    let spill = pow(max(0.0, 1.0 - dist / 4.2), 1.5) * 0.24 * smoothstep(-0.35, 0.45, cos_a);
+    return globals.spotlight_color_outer.rgb * (beam * dist_att + spill);
+}
+fn apply_terrain_spotlight(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>) -> vec4<f32> {
+    let ndc = vec2(
+        in.clip.x / max(globals.outline_params.x, 1.0) * 2.0 - 1.0,
+        1.0 - in.clip.y / max(globals.outline_params.y, 1.0) * 2.0,
+    );
+    let pixel_pos = globals.view_origin.xyz + studio_view_ray(ndc) * in.spherical;
+    let spot = studio_spotlight(pixel_pos);
+    if all(spot <= vec3(0.0)) {
+        return color;
+    }
+    let max_c = max(in.color.r, max(in.color.g, in.color.b));
+    let vertex_albedo = select(
+        vec3(0.85),
+        clamp(in.color.rgb / max(max_c, 0.08), vec3(0.0), vec3(1.0)),
+        max_c > 0.04,
+    );
+    let added = texel.rgb * vertex_albedo * spot * in.visibility;
+    return vec4(min(color.rgb + added, vec3(1.15)), color.a);
 }
 // `sky` and `block` are light levels, 0 to 15.
 fn sample_lightmap(sky: f32, block: f32) -> vec4<f32> {
@@ -837,8 +885,12 @@ fn solid_light(finished: vec4<f32>) -> vec4<f32> {
     return vec4(finished.rgb, 1.0);
 }
 // `solid_finish` with the UV's screen gradients given (`sprite_at`).
-fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<f32>,
+fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, base_color: vec4<f32>, du: vec2<f32>,
                    dv: vec2<f32>) -> vec4<f32> {
+    var color = base_color;
+    if globals.spotlight_pos_range.w > 0.0 && in.spherical < globals.spotlight_pos_range.w + 2.0 {
+        color = apply_terrain_spotlight(in, texel, color);
+    }
     // The mark, in the result's alpha for `solid_light`: below 0.75 a light source's pixel
     // shines, at which tier (mesher::hdr_tier) and how much (hdr_mark), by the texel's own
     // brightness, so its light level and face shading don't change it. Only pixels as bright
@@ -893,6 +945,9 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
     var color = texel * in.color;
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     if color.a < 0.01 { discard; }
+    if globals.spotlight_pos_range.w > 0.0 && in.spherical < globals.spotlight_pos_range.w + 2.0 {
+        color = apply_terrain_spotlight(in, texel, color);
+    }
     let finished = apply_fog(color, in.spherical, in.cylindrical);
     if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 {
         // The surface's own light, whatever its texel's alpha: what is behind it is light already.
@@ -918,6 +973,9 @@ struct NativeFluidOut {
     var lit = color * sample_lightmap(f32(light.x) / 16.0, block / 16.0);
     if globals.colored_count.x > 0u {
         lit = vec4(min(lit.rgb + color.rgb * native_colored_light(position), vec3(1.0)), lit.a);
+    }
+    if globals.spotlight_pos_range.w > 0.0 {
+        lit = vec4(min(lit.rgb + color.rgb * studio_spotlight(position), vec3(1.15)), lit.a);
     }
     return NativeFluidOut(globals.view_proj * vec4(world_warp_point(position), 1.0), uv, lit, u32(sprite.x),
         length(position), max(length(position.xz), abs(position.y)));
@@ -949,6 +1007,9 @@ struct NativeModelOut {
     var lit = color * sample_lightmap(f32(light.x) / 16.0, block / 16.0);
     if globals.colored_count.x > 0u {
         lit = vec4(min(lit.rgb + color.rgb * native_colored_light(position), vec3(1.0)), lit.a);
+    }
+    if globals.spotlight_pos_range.w > 0.0 {
+        lit = vec4(min(lit.rgb + color.rgb * studio_spotlight(position), vec3(1.15)), lit.a);
     }
     return NativeModelOut(globals.view_proj * vec4(world_warp_point(position), 1.0), uv, lit, layer >> 16u,
         length(position), max(length(position.xz), abs(position.y)),

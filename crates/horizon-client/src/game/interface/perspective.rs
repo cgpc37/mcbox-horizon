@@ -339,6 +339,9 @@ impl Game<'_> {
     /// front of) it, pulled in where visual shapes are in the way. Returns the
     /// position, yaw and pitch to render from.
     pub(super) fn camera_view(&mut self, partial: f32) -> Option<(glam::DVec3, f32, f32)> {
+        if let Some(ov) = &self.studio_inject.camera_override {
+            return Some((ov.position, ov.yaw, ov.pitch));
+        }
         if self.studio.flying() {
             return Some((
                 self.studio.freecam.position,
@@ -805,6 +808,9 @@ impl Game<'_> {
     /// `LevelExtractor`'s skip of the camera entity: the body shows for
     /// detached views, sleepers and Horizon's free camera.
     pub(super) fn own_body_in_view(&self) -> bool {
+        if let Some(ov) = &self.studio_inject.camera_override {
+            return ov.show_player_body;
+        }
         body_visible_in_view(self.view.detached, self.sleeping.is_some(), self.studio.flying())
     }
     /// Whether the player's own model shows in the world view (its body or,

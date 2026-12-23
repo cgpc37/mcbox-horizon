@@ -277,6 +277,7 @@ fn frame<'a>(
         camera: Default::default(),
         yaw: Default::default(),
         pitch: Default::default(),
+        roll: 0.0,
         fov_degrees: Default::default(),
         eye: Default::default(),
         eye_rotation: Default::default(),

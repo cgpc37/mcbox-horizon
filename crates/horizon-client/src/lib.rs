@@ -18,6 +18,7 @@ static ALLOCATOR: horizon_threads::GameAllocator = horizon_threads::GAME_ALLOCAT
 pub mod game;
 pub mod orb_limits;
 pub mod server_impulse;
+pub mod studio_host;
 
 #[cfg(test)]
 mod test_cwd_isolation {

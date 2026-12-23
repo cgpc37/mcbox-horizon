@@ -1925,14 +1925,15 @@ impl SoundEngine {
         let mut index = 0;
         while index < self.instance_to_channel.len() {
             let (id, handle) = self.instance_to_channel[index];
-            let music = self.instances.get(&id).is_some_and(|i| i.source == MUSIC);
-            if music && self.handle_stopped(handle) {
+            let source = self.instances.get(&id).map(|i| i.source);
+            let reapable = matches!(source, Some(MUSIC | UI));
+            if reapable && self.handle_stopped(handle) {
                 self.instance_to_channel.remove(index);
                 self.instance_handle.remove(&id);
                 self.handles.remove(&handle);
                 self.delete_time.remove(&id);
                 self.instance_by_source
-                    .retain(|e| e.0 != MUSIC || e.1 != id);
+                    .retain(|e| Some(e.0) != source || e.1 != id);
                 self.collect(id);
             } else {
                 index += 1;

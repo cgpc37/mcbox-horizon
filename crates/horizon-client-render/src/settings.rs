@@ -17,7 +17,7 @@ pub fn set_source_volumes(volumes: [f32; 11]) {
 /// The SoundSource an event plays on. Vanilla callers pick the source; this
 /// follows their conventions by event family.
 pub fn sound_source(event: &str) -> usize {
-    let e = event.trim_start_matches("minecraft:");
+    let e = event.split_once(':').map_or(event, |(_, path)| path);
     let index = |name: &str| SOUND_SOURCES.iter().position(|n| *n == name).unwrap_or(0);
     const HOSTILE: [&str; 42] = [
         "zombie",
@@ -1157,6 +1157,8 @@ mod tests {
             ("item.goat_horn.sound.0", 2),
             ("weather.rain", 3),
             ("ambient.cave", 8),
+            ("refurbished_furniture:block.lightswitch.flick", 4),
+            ("refurbished_furniture:ui.paddle_ball.retro_click", 10),
         ] {
             assert_eq!(sound_source(event), source, "{event}");
         }

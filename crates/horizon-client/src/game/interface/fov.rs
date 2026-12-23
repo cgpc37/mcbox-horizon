@@ -214,6 +214,9 @@ impl Game<'_> {
     }
     /// `Camera.calculateFov` with `modifyFovBasedOnDeathOrFluid`.
     pub(super) fn fov_degrees(&self, partial: f32, camera: [f64; 3]) -> f32 {
+        if let Some(ov) = &self.studio_inject.camera_override {
+            return ov.fov_degrees.clamp(1.0, 179.0);
+        }
         if self.studio.flying() {
             return self.studio.freecam.fov.clamp(1.0, 179.0);
         }

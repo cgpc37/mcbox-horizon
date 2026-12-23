@@ -20,6 +20,9 @@ pub(super) struct Sections {
     /// The views asked for the frame being built, in the order they draw, and whether `render`
     /// has yet to draw them.
     views: WorldViews,
+    /// Direct Studio auxiliary views queued for this frame (`Renderer::set_studio_views`),
+    /// merged cleanly with native mods' `world_views` without touching `render_slots`.
+    studio_views: Vec<native_render::WorldView>,
     asked: bool,
     /// Their frusta, relative to the camera they were asked for, joined to that camera's.
     seen: Option<JoinedFrusta>,
@@ -34,6 +37,7 @@ impl Default for Sections {
     fn default() -> Self {
         Self {
             views: WorldViews::default(),
+            studio_views: Vec::new(),
             asked: false,
             seen: None,
             visible: Default::default(),
@@ -48,8 +52,18 @@ impl Sections {
     /// call, while no mod listens.
     fn ask(&mut self, max_side: u32, cube: Option<native_render::WorldView>) {
         self.views.begin(max_side);
+        let mut any = false;
         if native_render::world_views_hooked() {
             native_render::world_views(&mut self.views);
+            any = true;
+        }
+        for view in &self.studio_views {
+            if !self.views.views().iter().any(|existing| existing.id == view.id) {
+                let _ = self.views.push(*view);
+                any = true;
+            }
+        }
+        if any {
             self.views.order();
         }
         // A panorama capture's face (`cube_capture`) comes after the mods' views, in a place of
@@ -155,6 +169,11 @@ impl Renderer {
             .map(|[solid, _, end]| (end - solid) as usize)
             .sum()
     }
+    /// Direct Studio auxiliary views queued for this frame (merged cleanly with native mods'
+    /// `world_views`, deduped by `view.id`, respecting `MAX_WORLD_VIEWS`).
+    pub fn set_studio_views(&mut self, views: Vec<crate::render_views::WorldView>) {
+        self.world_views.sections.studio_views = views;
+    }
     /// The player's own level this frame, as the game resolved it (`Game::client_own_level`),
     /// which a view naming a level is compared with: set before the views are asked for.
     pub fn set_world_view_own_level(&mut self, own_level: Option<mod_api::LevelRef>) {
@@ -205,8 +224,10 @@ impl Renderer {
             sections
                 .views
                 .refuse_all(WorldViewRefusalReason::TitleScreen);
+            self.world_views.targets.clear();
         } else if frame.title {
             sections.views.begin(self.world_view_side);
+            self.world_views.targets.clear();
         } else if !sections.asked {
             sections.ask(self.world_view_side, cube);
         }

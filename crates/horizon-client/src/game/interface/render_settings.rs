@@ -340,6 +340,9 @@ impl Game<'_> {
         }
         // And has no wall for the world border.
         self.border_renderer.invalidate();
+        if self.studio_hosted {
+            renderer.paced_elsewhere = true;
+        }
         self.renderer = Some(renderer);
         self.forget_atlas_slots();
         if !world_kept {

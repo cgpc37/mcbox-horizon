@@ -969,6 +969,24 @@ struct Globals {
     /// The world warp (`world_warp::WorldWarp::uniform`): `[0].x` 1 with one, `[1]` its
     /// parameters; zero draws the world flat.
     world_warp: world_warp::WarpUniform,
+    /// Studio real-time directional spotlight (`Renderer::set_studio_spotlight`):
+    /// xyz = camera-relative origin, w = max reach in blocks (`<= 0.0` disables).
+    spotlight_pos_range: [f32; 4],
+    /// xyz = normalized world-space forward direction, w = cos(inner hotspot half-angle).
+    spotlight_dir_inner: [f32; 4],
+    /// xyz = linear RGB color * intensity, w = cos(outer penumbra half-angle).
+    spotlight_color_outer: [f32; 4],
+}
+
+/// GPU-ready camera-relative directional spotlight uniform payload for MC Rust Studio.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StudioSpotlightUniform {
+    /// `xyz` = camera-relative origin, `w` = max reach in blocks (`<= 0.0` disables).
+    pub pos_range: [f32; 4],
+    /// `xyz` = normalized world-space forward direction, `w` = `cos(inner_half_angle)`.
+    pub dir_inner: [f32; 4],
+    /// `xyz` = linear RGB `color * intensity`, `w` = `cos(outer_half_angle)`.
+    pub color_outer: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1377,6 +1395,8 @@ pub struct Frame<'a> {
     pub camera: DVec3,
     pub yaw: f32,
     pub pitch: f32,
+    /// Optional camera roll about the view direction in degrees (0.0 for vanilla).
+    pub roll: f32,
     pub fov_degrees: f32,
     /// The camera entity's eye and view rotation (yaw, pitch): the camera's own except in a
     /// third-person view.
@@ -2347,6 +2367,8 @@ pub struct Renderer {
     post_effects: Option<crate::post_chain::PostEffects>,
     /// Where a screenshot's frame is drawn when the swapchain cannot be read back.
     readback: readback::Readback,
+    /// Optional real-time directional spotlight queued for this frame (`set_studio_spotlight`).
+    studio_spotlight: Option<StudioSpotlightUniform>,
     pub info: wgpu::AdapterInfo,
     pub suspended: bool,
     /// Why the last window frame was not drawn; `None` once one is (`not_drawn`).
@@ -5689,7 +5711,12 @@ impl Renderer {
                 .then(capture::Copies::default),
             capture: None,
             capture_result: None,
+            studio_spotlight: None,
         })
+    }
+    /// Sets or clears the Studio real-time directional spotlight uniform for the next rendered frame.
+    pub fn set_studio_spotlight(&mut self, spotlight: Option<StudioSpotlightUniform>) {
+        self.studio_spotlight = spotlight;
     }
     /// Classifies this renderer's active GPU adapter + system RAM for first-launch presets.
     pub fn hardware_tier(&self) -> crate::graphics::HardwareTier {
@@ -5979,7 +6006,7 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: config.format,
-            usage: config.usage,
+            usage: config.usage | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &config.view_formats,
         })
     }
@@ -8732,6 +8759,7 @@ impl Renderer {
             frame.fov_degrees,
             frame.yaw,
             frame.pitch,
+            frame.roll,
             frame.depth_far,
         ))
     }
@@ -8747,7 +8775,20 @@ impl Renderer {
         bob: Mat4,
         depth_far: f32,
     ) -> JoinedFrusta {
-        let views = ViewSet::single(self.screen_view(fov_degrees, yaw, pitch, depth_far));
+        self.camera_frustum_rolled(camera, fov_degrees, yaw, pitch, 0.0, bob, depth_far)
+    }
+    /// `camera_frustum` with an optional camera roll (in degrees).
+    pub fn camera_frustum_rolled(
+        &mut self,
+        camera: DVec3,
+        fov_degrees: f32,
+        yaw: f32,
+        pitch: f32,
+        roll: f32,
+        bob: Mat4,
+        depth_far: f32,
+    ) -> JoinedFrusta {
+        let views = ViewSet::single(self.screen_view(fov_degrees, yaw, pitch, roll, depth_far));
         let planes = frustum(views.cull().view_proj(bob));
         let camera_view = Frustum { planes, warp: None }.warped(self.world_warp);
         self.ask_world_views(camera, depth_far, camera_view)
@@ -8770,7 +8811,19 @@ impl Renderer {
         bob: Mat4,
         depth_far: f32,
     ) -> JoinedFrusta {
-        let views = ViewSet::single(self.screen_view(fov_degrees, yaw, pitch, depth_far));
+        self.camera_frustum_with_jitter_rolled(fov_degrees, yaw, pitch, 0.0, bob, depth_far)
+    }
+    /// `camera_frustum_with_jitter` with an optional camera roll (in degrees).
+    pub fn camera_frustum_with_jitter_rolled(
+        &self,
+        fov_degrees: f32,
+        yaw: f32,
+        pitch: f32,
+        roll: f32,
+        bob: Mat4,
+        depth_far: f32,
+    ) -> JoinedFrusta {
+        let views = ViewSet::single(self.screen_view(fov_degrees, yaw, pitch, roll, depth_far));
         let size = self
             .world_post
             .taa_render_size([self.config.width, self.config.height]);
@@ -8778,9 +8831,9 @@ impl Renderer {
             taa_frustum(views.cull().view_proj(bob), size).warped(self.world_warp),
         )
     }
-    fn screen_view(&self, fov_degrees: f32, yaw: f32, pitch: f32, far: f32) -> View {
+    fn screen_view(&self, fov_degrees: f32, yaw: f32, pitch: f32, roll: f32, far: f32) -> View {
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
-        View::screen(yaw, pitch, fov_degrees, aspect, far)
+        View::screen(yaw, pitch, roll, fov_degrees, aspect, far)
     }
     /// The vanilla formula's lightmap (`lightmap.fsh`), per (block, sky) level: the texture when
     /// no pack's core/lightmap runs, and the table the debug lightmap overlay reads either way.
@@ -9203,6 +9256,10 @@ impl Renderer {
     /// alone cannot restore resources belonging to a lost device.
     pub fn device_lost(&self) -> bool {
         self.device_lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Shared HUD/entity sprite atlas texture (`hud.atlas_texture`) for Studio GPU entity previews.
+    pub fn entity_atlas_texture(&self) -> Option<&wgpu::Texture> {
+        self.hud.atlas_texture.as_ref()
     }
     /// The frame size of the pending `scaled` screenshot when it is larger than the
     /// window: the window's times the Resolution Scale (when above 100%) and
@@ -9790,6 +9847,15 @@ impl Renderer {
         let sun = Vec3::new(0.0, sun_angle.cos(), -sun_angle.sin());
         let (fog_color, fog) = fog_uniform(frame);
         let sky_visible = sky_open(frame);
+        let (spotlight_pos_range, spotlight_dir_inner, spotlight_color_outer) =
+            if !frame.title
+                && let Some(spot) = self.studio_spotlight
+                && spot.pos_range[3] > 0.0
+            {
+                (spot.pos_range, spot.dir_inner, spot.color_outer)
+            } else {
+                ([0.0; 4], [0.0, 0.0, -1.0, 1.0], [0.0; 4])
+            };
         let globals = Globals {
             view_proj: jittered.to_cols_array_2d(),
             fog_color,
@@ -9892,6 +9958,9 @@ impl Renderer {
             view_origin: [0.0; 4],
             world_view: [0.0; 4],
             world_warp: WorldWarp::uniform(frame.world_warp),
+            spotlight_pos_range,
+            spotlight_dir_inner,
+            spotlight_color_outer,
         };
         self.uploads
             .buffer(&mut encoder, &self.globals, 0, bytemuck::bytes_of(&globals));
@@ -9938,6 +10007,8 @@ impl Renderer {
                 view_proj: hand_view_proj.to_cols_array_2d(),
                 // The hand is drawn in the camera's space, not the world's: never bent.
                 world_warp: WorldWarp::uniform(None),
+                // Keep first-person hands & held viewmodels free of spotlight-origin discontinuity.
+                spotlight_pos_range: [0.0; 4],
                 ..globals
             };
             self.uploads.buffer(
@@ -12513,6 +12584,7 @@ impl Renderer {
                     inverse_view,
                     fog_ends,
                     hdr_light: [0.0, 0.0, globals.hdr_light[2], 0.0],
+                    spotlight_pos_range: [0.0; 4],
                     ..globals
                 };
                 self.uploads.buffer(
@@ -14528,7 +14600,14 @@ impl Renderer {
             );
         }
         if !frame.title {
-            self.draw_world_views(&mut encoder, frame, globals, flat_frame, entity_quads);
+            self.draw_world_views(
+                &mut encoder,
+                frame,
+                globals,
+                flat_frame,
+                entity_quads,
+                [debug_opaque, debug_depth, debug_top],
+            );
             if native_render::world_drawn_hooked() {
                 let (depth, depth_size) = match &scaled {
                     Some((_, depth)) => (depth, self.world_post.size().unwrap_or(size)),

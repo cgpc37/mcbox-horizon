@@ -49,11 +49,20 @@ impl ViewCamera {
         if view.mirror {
             rotation = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * rotation;
         }
-        let projection = super::world_projection(view.fov_degrees, aspect, far);
+        let ortho = view.ortho_half_height.filter(|&h| h.is_finite() && h > 0.0);
+        let projection = match ortho {
+            Some(h) => {
+                let half_w = h * aspect;
+                Mat4::orthographic_rh(-half_w, half_w, -h, h, far, super::NEAR_PLANE)
+            }
+            None => super::world_projection(view.fov_degrees, aspect, far),
+        };
         let offset = (view.camera - camera).as_vec3();
         let mut own_view_proj = projection * rotation;
         let mut world_view = [if view.mirror { -1.0 } else { 1.0 }, 0.0, 0.0, 0.0];
-        if let Some(plane) = view.camera_clip_plane() {
+        if ortho.is_none()
+            && let Some(plane) = view.camera_clip_plane()
+        {
             let k = corner_cosine((view.fov_degrees.to_radians() / 2.0).tan(), aspect);
             own_view_proj = near_plane_on(own_view_proj, plane, k);
             // Depth at `w` is a constant plus `k * -plane.w / w`: a shift of that term's share
@@ -115,7 +124,7 @@ pub(super) struct Target {
 /// The views' targets by id, the pipelines mirrored views draw with, the entities' one clipped
 /// views draw with (`ENTITY_MARGIN`), and this frame's views and their sections.
 pub(super) struct Kept {
-    targets: HashMap<u64, Target>,
+    pub(super) targets: HashMap<u64, Target>,
     /// The panorama face's target, kept while a capture runs (its id may be a mod's too).
     capture_target: Option<Target>,
     flipped: Flipped,
@@ -161,9 +170,22 @@ struct Lists {
     pub flat: bool,
     pub hdr: bool,
     pub entity_quads: u32,
+    pub debug_opaque: u32,
+    pub debug_depth: u32,
+    pub debug_top: u32,
 }
 
 impl Renderer {
+    /// Returns the rendered offscreen color texture, texture view, and dimensions of a
+    /// secondary [`crate::render_views::WorldView`] by `id` (zero-copy for `egui-wgpu`).
+    pub fn world_view_color(
+        &self,
+        id: u64,
+    ) -> Option<(&wgpu::Texture, &wgpu::TextureView, [u32; 2])> {
+        let target = self.world_views.targets.get(&id)?;
+        Some((&target.color, &target.color_view, target.size))
+    }
+
     /// Draws each of this frame's views (`view_sections::Sections`) and hands it to
     /// `native_world_view_drawn`. The views' globals go in the frame's own buffer, its bind
     /// groups with it, and the frame's are put back after them, all in `encoder`'s order.
@@ -175,6 +197,7 @@ impl Renderer {
         globals: Globals,
         flat: bool,
         entity_quads: u32,
+        [debug_opaque, debug_depth, debug_top]: [u32; 3],
     ) {
         let views = self.world_views.sections.take_views();
         let [r, g, b, _] = globals.fog_color.map(f64::from);
@@ -190,6 +213,9 @@ impl Renderer {
             flat,
             hdr: self.hdr.is_some(),
             entity_quads,
+            debug_opaque,
+            debug_depth,
+            debug_top,
         };
         let format = self.output.frame.format;
         let mut targets = std::mem::take(&mut self.world_views.targets);
@@ -406,6 +432,24 @@ impl Renderer {
                 self.draw_sections_from(&mut pass, &self.indirect, 0, first, count, pulled);
             }
         }
+        if view.include_debug_lines {
+            pass.set_bind_group(0, &self.group, &[]);
+            if lists.debug_opaque > 0 {
+                pass.set_pipeline(&self.debug_lines_opaque);
+                pass.set_vertex_buffer(0, self.debug_line_buffer.slice(..));
+                pass.draw(0..4, 0..lists.debug_opaque);
+            }
+            if lists.debug_depth > lists.debug_opaque {
+                pass.set_pipeline(&self.debug_lines);
+                pass.set_vertex_buffer(0, self.debug_line_buffer.slice(..));
+                pass.draw(0..4, lists.debug_opaque..lists.debug_depth);
+            }
+            if lists.debug_top > 0 {
+                pass.set_pipeline(&self.debug_lines_on_top);
+                pass.set_vertex_buffer(0, self.debug_line_buffer.slice(..));
+                pass.draw(0..4, lists.debug_depth..lists.debug_depth + lists.debug_top);
+            }
+        }
     }
 }
 
@@ -466,7 +510,7 @@ mod tests {
             native_render::WorldView::new(1, camera, yaw, pitch, 70.0, [320, 180])
         };
         let here = ViewCamera::new(&at(frame_camera, 30.0, 10.0), frame_camera, 512.0);
-        let screen = super::super::View::screen(30.0, 10.0, 70.0, 320.0 / 180.0, 512.0);
+        let screen = super::super::View::screen(30.0, 10.0, 0.0, 70.0, 320.0 / 180.0, 512.0);
         assert!(
             here.view_proj
                 .abs_diff_eq(screen.view_proj(Mat4::IDENTITY), 1e-6)
@@ -551,5 +595,22 @@ mod tests {
             .with_clip_plane([0.0, 0.0, 1.0, -1e-43]);
         let camera = ViewCamera::new(&near, DVec3::ZERO, 1000.0);
         assert_eq!(camera.world_view, [1.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn an_orthographic_view_uses_reversed_z_and_half_extents() {
+        let origin = DVec3::new(0.0, 80.0, 0.0);
+        // Looking north (-z): yaw 180, pitch 0 -> eye +x is world +x, eye +y is world +y, eye -z is world -z
+        let view = native_render::WorldView::new(1, origin, 180.0, 0.0, 70.0, [400, 200])
+            .with_ortho_half_height(10.0);
+        let camera = ViewCamera::new(&view, origin, 500.0);
+        let near = camera.own_view_proj * Vec4::new(0.0, 0.0, -super::super::NEAR_PLANE, 1.0);
+        assert!((near.z / near.w - 1.0).abs() < 1e-5, "{near}");
+        let far = camera.own_view_proj * Vec4::new(0.0, 0.0, -500.0, 1.0);
+        assert!(far.z.abs() < 1e-5 && (far.w - 1.0).abs() < 1e-5, "{far}");
+        // aspect = 2.0 => half_w = 20.0, half_h = 10.0
+        let corner = camera.own_view_proj * Vec4::new(20.0, 10.0, -100.0, 1.0);
+        assert!((corner.x - 1.0).abs() < 1e-5 && (corner.y - 1.0).abs() < 1e-5, "{corner}");
+        assert!(corner.z > 0.0 && corner.z < 1.0, "{corner}");
     }
 }

@@ -22,12 +22,23 @@ impl Startup {
 /// and resource marker metadata only: no logging, account loading, mods or worker threads.
 /// Account IO, cwd changes and command registration remain in Options::read, after leases.
 pub fn prepare() -> Startup {
+    prepare_with_args(std::env::args_os().skip(1))
+}
+
+/// Validates startup arguments from an explicit iterator instead of reading `std::env::args_os()`
+/// directly. Used by host binaries (such as MC Rust Studio) that parse their own studio-level
+/// CLI flags before handing Horizon's arguments to `entry::start_with_studio_host`.
+pub fn prepare_with_args<I, S>(args: I) -> Startup
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     horizon_mod_package::holder::enter();
     game::exit_if_supervisor_is_gone();
     let result: crate::Result<_> = (|| {
         let mut command = std::process::Command::new(std::env::current_exe()?);
-        command.args(std::env::args_os().skip(1));
+        command.args(args);
         let launch = LaunchArguments::for_command(&command)?;
         let options = game::Options::validate(launch.clone())?;
         Ok((launch, options))
@@ -100,6 +111,33 @@ pub fn start<G>(
     ) -> (horizon_mod_package::selection::StartupPackages, G),
     code: CodeRuntime,
     startup: Startup,
+) {
+    start_inner(native, load, code, startup, None);
+}
+
+/// Start the engine embedded in-process under a [`crate::studio_host::StudioHost`].
+pub fn start_with_studio_host<G>(
+    native: horizon_mod_package::runtime::Runtime,
+    load: impl FnOnce(
+        &horizon_mod_package::runtime::Runtime,
+        &LaunchArguments,
+    ) -> (horizon_mod_package::selection::StartupPackages, G),
+    code: CodeRuntime,
+    startup: Startup,
+    host: Box<dyn crate::studio_host::StudioHost>,
+) {
+    start_inner(native, load, code, startup, Some(host));
+}
+
+fn start_inner<G>(
+    native: horizon_mod_package::runtime::Runtime,
+    load: impl FnOnce(
+        &horizon_mod_package::runtime::Runtime,
+        &LaunchArguments,
+    ) -> (horizon_mod_package::selection::StartupPackages, G),
+    code: CodeRuntime,
+    startup: Startup,
+    studio_host: Option<Box<dyn crate::studio_host::StudioHost>>,
 ) {
     // The startup spans count from here, before the allocator, hooks and languages are set up.
     let started = std::time::Instant::now();
@@ -237,7 +275,11 @@ pub fn start<G>(
     horizon_items::items::install_declared_fluids(mod_api::__private::declared_fluid_ids);
     install_client_hooks();
     raise_open_file_limit();
-    if let Err(error) = game::run_with(options, native, packages) {
+    let run_result = match studio_host {
+        Some(host) => game::run_with_studio(options, native, packages, host),
+        None => game::run_with(options, native, packages),
+    };
+    if let Err(error) = run_result {
         // A bad command line is the caller's mistake, not a crash: no report.
         let missing_mods = game::dedicated::is_missing_mods_refusal(error.as_ref());
         let usage = error.is::<game::UsageError>() || missing_mods;
