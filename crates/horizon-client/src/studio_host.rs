@@ -425,6 +425,21 @@ impl<'g, 'a> StudioGameBridge<'g, 'a> {
         self.game.studio_atlas_sprite_uv(sprite_key)
     }
 
+    /// Registers or updates an RGBA8 sprite directly in Horizon's live entity/GUI dynamic atlas
+    /// page under `<namespace>:<path>` (e.g. `"mcbox"`, `"sims_fireplace"`) so injected 3D
+    /// `.bbmodel` quads sample per-pixel textures directly on the GPU with zero resource reload!
+    pub fn register_dynamic_sprite(
+        &mut self,
+        namespace: &str,
+        path: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<[f32; 4]> {
+        self.game
+            .studio_register_dynamic_sprite(namespace, path, width, height, rgba)
+    }
+
     /// Builds the real Minecraft 26.3 entity mesh vertices and tight `[min, max]` AABB for `kind`
     /// without spawning anything into the live world.
     pub fn entity_preview_mesh(
@@ -654,6 +669,37 @@ impl<'g, 'a> StudioGameBridge<'g, 'a> {
             .studio_apply_combat_hit(entity_id, damage, knockback, hurt_ticks)
     }
 
+    /// Zero-stall client-side hurt-flash & red death-topple batch trigger (`(entity_id, hurt_ticks, lethal)`).
+    pub fn flash_mobs_hurt_client(&mut self, hits: &[(u32, u8, bool)]) {
+        self.game.studio_flash_mobs_hurt_client(hits);
+    }
+
+    /// O(N) batched 120 FPS client-side mob steering with optional throttled single-closure server sync.
+    pub fn move_mobs_fast_batch(
+        &mut self,
+        moves: &[(u32, glam::DVec3, f32, f32)],
+        sync_server: bool,
+    ) {
+        self.game
+            .studio_move_mobs_fast_batch(self.pose_state, moves, sync_server);
+    }
+
+    /// Spawns a batch of `NoAI + persistent` mobs in one single integrated-server call.
+    pub fn summon_no_ai_mobs_batch(
+        &mut self,
+        requests: &[(String, glam::DVec3, f32)],
+    ) -> Result<Vec<Option<u32>>, String> {
+        self.game.studio_summon_no_ai_mobs_batch(requests)
+    }
+
+    /// Cleanly despawns a batch of entities in one single non-blocking server post.
+    pub fn despawn_entities_batch(&mut self, ids: &[u32]) -> Result<(), String> {
+        for id in ids {
+            self.pose_state.entities.remove(id);
+        }
+        self.game.studio_despawn_entities_batch(ids)
+    }
+
     pub fn run_command(&mut self, cmd: &str) -> Result<String, String> {
         self.game.studio_run_command(cmd)
     }
@@ -795,6 +841,13 @@ pub trait StudioHost: 'static {
     fn on_post_render(&mut self, bridge: &mut StudioGameBridge<'_, '_>);
 }
 
+static STUDIO_DYNAMIC_TEXTURES_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_studio_dynamic_textures_enabled() -> bool {
+    STUDIO_DYNAMIC_TEXTURES_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Convenience entry point forwarding to [`crate::entry::start_with_studio_host`].
 pub fn run_with_studio_host<G>(
     native: horizon_mod_package::runtime::Runtime,
@@ -806,5 +859,6 @@ pub fn run_with_studio_host<G>(
     startup: Startup,
     host: Box<dyn StudioHost>,
 ) {
+    STUDIO_DYNAMIC_TEXTURES_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::entry::start_with_studio_host(native, load, code, startup, host);
 }

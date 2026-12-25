@@ -150,6 +150,7 @@ impl Game<'_> {
 /// at the first load and on a resource reload.
 pub(in crate::game) fn mod_image_slot() -> bool {
     !mod_api::__private::mods().is_empty()
+        || crate::studio_host::is_studio_dynamic_textures_enabled()
 }
 
 impl UiResources {
